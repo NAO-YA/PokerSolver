@@ -1,8 +1,14 @@
-//! リバーのベッティングツリー。
+//! ベッティングツリー (ターン開始またはリバー開始)。
 //!
 //! プレイヤー 0 = OOP (先に行動), 1 = IP。
-//! 利得はゼロサムに直してある: リバー開始時のポット P は両者が半分ずつ出したものとみなし、
-//! 「勝者の利得 = P/2 + 敗者がリバーで出した額」「敗者の利得 = その符号反転」とする。
+//! 利得はゼロサムに直してある: 開始時のポット P は両者が半分ずつ出したものとみなし、
+//! 「勝者の利得 = P/2 + 敗者が開始後に出した額」「敗者の利得 = その符号反転」とする。
+//!
+//! ノードは深さ優先の順に並ぶ (あるノードの部分木は連続した番号の範囲になる)。
+//! チャンスノードの子を並列に処理するとき、この性質でデータを安全に分割できる。
+
+use crate::cards::Card;
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -11,9 +17,9 @@ pub enum Action {
     Call,
     /// ベット額
     Bet(f64),
-    /// レイズ後の合計額 (raise to)
+    /// レイズ後の合計額 (そのストリートで出した額の合計, raise to)
     Raise(f64),
-    /// オールイン後の合計額
+    /// オールイン後の合計額 (そのストリートで出した額の合計)
     AllIn(f64),
 }
 
@@ -40,34 +46,64 @@ impl Action {
 
 #[derive(Clone, Debug)]
 pub enum Node {
-    Action { player: usize, actions: Vec<Action>, children: Vec<usize> },
+    /// 手番。end は部分木の終わり (最後のノード番号 + 1)
+    Action { player: usize, actions: Vec<Action>, children: Vec<usize>, end: usize },
+    /// 次のカードが配られる。children[i] は cards[i] が出たときの続き。
+    /// prob は 1 枚あたりの確率 (両者の手札 4 枚を除いた残りから一様)
+    Chance { cards: Vec<Card>, children: Vec<usize>, end: usize, prob: f64 },
     /// folder が降りた。相手の利得は +payoff
     Fold { folder: usize, payoff: f64 },
-    /// ショーダウン。勝者の利得は +payoff、引き分けは 0
-    Showdown { payoff: f64 },
+    /// ショーダウン。勝者の利得は +payoff、引き分けは 0。board_id は Tree::boards の番号
+    Showdown { payoff: f64, board_id: usize },
 }
 
-#[derive(Clone, Debug)]
-pub struct TreeConfig {
-    /// リバー開始時のポット
-    pub pot: f64,
-    /// リバー開始時の有効スタック (両者共通)
-    pub stack: f64,
+/// 1 つのストリートのベットサイズ
+#[derive(Clone, Debug, Default)]
+pub struct StreetConfig {
     /// ベットサイズ (ポットに対する割合)。[OOP, IP]
     pub bet_sizes: [Vec<f64>; 2],
     /// レイズサイズ (コール後のポットに対する割合)。[OOP, IP]
     pub raise_sizes: [Vec<f64>; 2],
-    /// ベット + レイズの回数の上限 (3 なら bet, raise, re-raise まで)
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeConfig {
+    /// 開始時のポット
+    pub pot: f64,
+    /// 開始時の有効スタック (両者共通)
+    pub stack: f64,
+    pub turn: StreetConfig,
+    pub river: StreetConfig,
+    /// 1 ストリートあたりのベット + レイズの回数の上限 (3 なら bet, raise, re-raise まで)
     pub max_bets: usize,
     /// ベット/レイズの選択肢に常にオールインを加える
     pub add_allin: bool,
 }
 
+pub struct Tree {
+    /// 根はインデックス 0
+    pub nodes: Vec<Node>,
+    /// ショーダウンで使う最終ボード (5 枚) の一覧
+    pub boards: Vec<Vec<Card>>,
+}
+
 const EPS: f64 = 1e-9;
+
+/// ストリート開始時の状況
+#[derive(Clone, Copy)]
+struct Street {
+    pot: f64,
+    stack: f64,
+    /// このストリートより前に各プレイヤーが出した額
+    invested: f64,
+}
 
 struct Builder<'a> {
     cfg: &'a TreeConfig,
     nodes: Vec<Node>,
+    board: Vec<Card>,
+    boards: Vec<Vec<Card>>,
+    board_ids: HashMap<u64, usize>,
 }
 
 impl Builder<'_> {
@@ -76,9 +112,26 @@ impl Builder<'_> {
         self.nodes.len() - 1
     }
 
+    fn sizes(&self) -> &StreetConfig {
+        if self.board.len() == 4 {
+            &self.cfg.turn
+        } else {
+            &self.cfg.river
+        }
+    }
+
+    fn board_id(&mut self) -> usize {
+        let mask = self.board.iter().fold(0u64, |m, &c| m | 1 << c);
+        if let Some(&id) = self.board_ids.get(&mask) {
+            return id;
+        }
+        self.boards.push(self.board.clone());
+        self.board_ids.insert(mask, self.boards.len() - 1);
+        self.boards.len() - 1
+    }
+
     /// 候補額を「スタックで頭打ち・昇順・重複なし」に整える
-    fn clean_sizes(&self, mut sizes: Vec<f64>, min: f64) -> Vec<f64> {
-        let stack = self.cfg.stack;
+    fn clean_sizes(&self, mut sizes: Vec<f64>, min: f64, stack: f64) -> Vec<f64> {
         for s in sizes.iter_mut() {
             *s = s.max(min).min(stack);
         }
@@ -90,121 +143,166 @@ impl Builder<'_> {
         sizes
     }
 
-    /// commit: 各プレイヤーがリバーで出した額 / last_raise: 直前のベット・レイズの上乗せ額
-    fn build(&mut self, player: usize, commit: [f64; 2], num_bets: usize, last_raise: f64) -> usize {
+    /// ストリートの最初 (OOP の手番) から作る
+    fn build_street(&mut self, invested: f64) -> usize {
+        let st = Street { pot: self.cfg.pot + 2.0 * invested, stack: self.cfg.stack - invested, invested };
+        self.build_action(st, 0, [0.0, 0.0], 0, 0.0)
+    }
+
+    /// ストリートのベッティングが終わった (両者が invested ずつ出した状態)。
+    /// リバーならショーダウン、そうでなければ次のカードを配る。
+    fn end_street(&mut self, invested: f64) -> usize {
+        if self.board.len() == 5 {
+            let board_id = self.board_id();
+            return self.push(Node::Showdown { payoff: self.cfg.pot / 2.0 + invested, board_id });
+        }
+        let idx = self.push(Node::Fold { folder: 0, payoff: 0.0 }); // 仮置き
+        let cards: Vec<Card> = (0..52).filter(|c| !self.board.contains(c)).collect();
+        let prob = 1.0 / (52 - self.board.len() - 4) as f64;
+        let all_in = self.cfg.stack - invested <= EPS;
+        let mut children = Vec::with_capacity(cards.len());
+        for &card in &cards {
+            self.board.push(card);
+            // オールイン済みなら、もうベッティングはない
+            children.push(if all_in { self.end_street(invested) } else { self.build_street(invested) });
+            self.board.pop();
+        }
+        self.nodes[idx] = Node::Chance { cards, children, end: self.nodes.len(), prob };
+        idx
+    }
+
+    /// commit: 各プレイヤーがこのストリートで出した額 / last_raise: 直前のベット・レイズの上乗せ額
+    fn build_action(&mut self, st: Street, player: usize, commit: [f64; 2], num_bets: usize, last_raise: f64) -> usize {
         let cfg = self.cfg;
         let opp = 1 - player;
         let half_pot = cfg.pot / 2.0;
-        let idx = self.push(Node::Showdown { payoff: 0.0 }); // 仮置き
+        let idx = self.push(Node::Fold { folder: 0, payoff: 0.0 }); // 仮置き
         let mut actions = Vec::new();
         let mut children = Vec::new();
 
         if commit[opp] > commit[player] + EPS {
             // ベット/レイズを受けている
             actions.push(Action::Fold);
-            children.push(self.push(Node::Fold { folder: player, payoff: half_pot + commit[player] }));
+            children.push(self.push(Node::Fold { folder: player, payoff: half_pot + st.invested + commit[player] }));
             actions.push(Action::Call);
-            children.push(self.push(Node::Showdown { payoff: half_pot + commit[opp] }));
+            children.push(self.end_street(st.invested + commit[opp]));
 
-            if num_bets < cfg.max_bets && commit[opp] < cfg.stack - EPS {
-                let pot_after_call = cfg.pot + 2.0 * commit[opp];
+            if num_bets < cfg.max_bets && commit[opp] < st.stack - EPS {
+                let pot_after_call = st.pot + 2.0 * commit[opp];
                 let candidates =
-                    cfg.raise_sizes[player].iter().map(|f| commit[opp] + f * pot_after_call).collect();
+                    self.sizes().raise_sizes[player].iter().map(|f| commit[opp] + f * pot_after_call).collect();
                 // ミニマムレイズ: 直前の上乗せ額以上
-                for to in self.clean_sizes(candidates, commit[opp] + last_raise) {
+                for to in self.clean_sizes(candidates, commit[opp] + last_raise, st.stack) {
                     let mut next = commit;
                     next[player] = to;
-                    actions.push(if to >= cfg.stack - EPS { Action::AllIn(to) } else { Action::Raise(to) });
-                    children.push(self.build(opp, next, num_bets + 1, to - commit[opp]));
+                    actions.push(if to >= st.stack - EPS { Action::AllIn(to) } else { Action::Raise(to) });
+                    children.push(self.build_action(st, opp, next, num_bets + 1, to - commit[opp]));
                 }
             }
         } else {
             actions.push(Action::Check);
             if player == 0 {
-                children.push(self.build(1, commit, num_bets, 0.0));
+                children.push(self.build_action(st, 1, commit, num_bets, 0.0));
             } else {
-                children.push(self.push(Node::Showdown { payoff: half_pot + commit[0] }));
+                children.push(self.end_street(st.invested));
             }
-            if cfg.max_bets > 0 && cfg.stack > EPS {
-                let candidates = cfg.bet_sizes[player].iter().map(|f| f * cfg.pot).collect();
-                for amount in self.clean_sizes(candidates, 0.0) {
+            if cfg.max_bets > 0 && st.stack > EPS {
+                let candidates = self.sizes().bet_sizes[player].iter().map(|f| f * st.pot).collect();
+                for amount in self.clean_sizes(candidates, 0.0, st.stack) {
                     let mut next = commit;
                     next[player] = amount;
-                    actions.push(if amount >= cfg.stack - EPS {
-                        Action::AllIn(amount)
-                    } else {
-                        Action::Bet(amount)
-                    });
-                    children.push(self.build(opp, next, 1, amount));
+                    actions.push(if amount >= st.stack - EPS { Action::AllIn(amount) } else { Action::Bet(amount) });
+                    children.push(self.build_action(st, opp, next, 1, amount));
                 }
             }
         }
-        self.nodes[idx] = Node::Action { player, actions, children };
+        self.nodes[idx] = Node::Action { player, actions, children, end: self.nodes.len() };
         idx
     }
 }
 
-/// ツリーを作る。根はインデックス 0 (OOP の手番)。
-pub fn build_tree(cfg: &TreeConfig) -> Result<Vec<Node>, String> {
+/// ツリーを作る。board が 4 枚ならターンから、5 枚ならリバーから。
+pub fn build_tree(cfg: &TreeConfig, board: &[Card]) -> Result<Tree, String> {
+    if board.len() != 4 && board.len() != 5 {
+        return Err(format!(
+            "ボードは 4 枚 (ターン) か 5 枚 (リバー) で指定してください ({} 枚でした)",
+            board.len()
+        ));
+    }
+    for (i, c) in board.iter().enumerate() {
+        if *c >= 52 || board[..i].contains(c) {
+            return Err("ボードのカードが不正です".to_string());
+        }
+    }
     if !(cfg.pot > 0.0) {
         return Err("ポットは正の値にしてください".to_string());
     }
     if !(cfg.stack >= 0.0) {
         return Err("スタックは 0 以上にしてください".to_string());
     }
-    for sizes in cfg.bet_sizes.iter().chain(cfg.raise_sizes.iter()) {
-        if sizes.iter().any(|&s| !(s > 0.0)) {
+    for st in [&cfg.turn, &cfg.river] {
+        if st.bet_sizes.iter().chain(st.raise_sizes.iter()).flatten().any(|&s| !(s > 0.0)) {
             return Err("ベット/レイズサイズは正の値にしてください".to_string());
         }
     }
-    let mut b = Builder { cfg, nodes: Vec::new() };
-    b.build(0, [0.0, 0.0], 0, 0.0);
-    Ok(b.nodes)
+    let mut b = Builder { cfg, nodes: Vec::new(), board: board.to_vec(), boards: Vec::new(), board_ids: HashMap::new() };
+    b.build_street(0.0);
+    Ok(Tree { nodes: b.nodes, boards: b.boards })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cards::{card_to_string, parse_cards};
+
+    fn street(bets: &[f64], raises: &[f64]) -> StreetConfig {
+        StreetConfig { bet_sizes: [bets.to_vec(), bets.to_vec()], raise_sizes: [raises.to_vec(), raises.to_vec()] }
+    }
 
     fn cfg(bets: &[f64], raises: &[f64], max_bets: usize, add_allin: bool) -> TreeConfig {
-        TreeConfig {
-            pot: 100.0,
-            stack: 200.0,
-            bet_sizes: [bets.to_vec(), bets.to_vec()],
-            raise_sizes: [raises.to_vec(), raises.to_vec()],
-            max_bets,
-            add_allin,
-        }
+        TreeConfig { pot: 100.0, stack: 200.0, turn: street(bets, raises), river: street(bets, raises), max_bets, add_allin }
+    }
+
+    fn river(c: &TreeConfig) -> Vec<Node> {
+        build_tree(c, &parse_cards("Ks7h2d4c9s").unwrap()).unwrap().nodes
     }
 
     fn labels(tree: &[Node], idx: usize) -> Vec<String> {
         match &tree[idx] {
             Node::Action { actions, .. } => actions.iter().map(|a| a.label()).collect(),
-            _ => panic!("action node expected"),
+            other => panic!("action node expected: {other:?}"),
         }
     }
 
+    /// 行動ラベルまたはカード名で子をたどる
     fn child(tree: &[Node], idx: usize, label: &str) -> usize {
         match &tree[idx] {
             Node::Action { actions, children, .. } => {
                 children[actions.iter().position(|a| a.label() == label).unwrap()]
             }
-            _ => panic!("action node expected"),
+            Node::Chance { cards, children, .. } => {
+                children[cards.iter().position(|&c| card_to_string(c) == label).unwrap()]
+            }
+            other => panic!("no children: {other:?}"),
         }
+    }
+
+    fn follow(tree: &[Node], path: &[&str]) -> usize {
+        path.iter().fold(0, |node, label| child(tree, node, label))
     }
 
     #[test]
     fn check_only() {
-        let tree = build_tree(&cfg(&[], &[], 0, true)).unwrap();
+        let tree = river(&cfg(&[], &[], 0, true));
         assert_eq!(labels(&tree, 0), ["check"]);
         let ip = child(&tree, 0, "check");
         assert_eq!(labels(&tree, ip), ["check"]);
-        assert!(matches!(tree[child(&tree, ip, "check")], Node::Showdown { payoff } if payoff == 50.0));
+        assert!(matches!(tree[child(&tree, ip, "check")], Node::Showdown { payoff, .. } if payoff == 50.0));
     }
 
     #[test]
     fn bets_and_raises() {
-        let tree = build_tree(&cfg(&[0.5, 1.0], &[1.0], 3, true)).unwrap();
+        let tree = river(&cfg(&[0.5, 1.0], &[1.0], 3, true));
         assert_eq!(labels(&tree, 0), ["check", "bet 50", "bet 100", "allin 200"]);
 
         // OOP が 50 ベット -> IP
@@ -213,13 +311,13 @@ mod tests {
         // ポットレイズ: コール後のポット 200 を上乗せ -> 合計 250 だがスタック 200 で頭打ち
         assert_eq!(labels(&tree, ip), ["fold", "call", "allin 200"]);
         assert!(matches!(tree[child(&tree, ip, "fold")], Node::Fold { folder: 1, payoff } if payoff == 50.0));
-        assert!(matches!(tree[child(&tree, ip, "call")], Node::Showdown { payoff } if payoff == 100.0));
+        assert!(matches!(tree[child(&tree, ip, "call")], Node::Showdown { payoff, .. } if payoff == 100.0));
 
         // オールインを受けた OOP は fold / call のみ
         let oop = child(&tree, ip, "allin 200");
         assert_eq!(labels(&tree, oop), ["fold", "call"]);
         assert!(matches!(tree[child(&tree, oop, "fold")], Node::Fold { folder: 0, payoff } if payoff == 100.0));
-        assert!(matches!(tree[child(&tree, oop, "call")], Node::Showdown { payoff } if payoff == 250.0));
+        assert!(matches!(tree[child(&tree, oop, "call")], Node::Showdown { payoff, .. } if payoff == 250.0));
 
         // check -> IP は同じベットの選択肢を持つ
         let ip = child(&tree, 0, "check");
@@ -230,7 +328,7 @@ mod tests {
     fn raise_sizing_and_cap() {
         let mut c = cfg(&[0.25], &[0.5], 2, false);
         c.stack = 1000.0;
-        let tree = build_tree(&c).unwrap();
+        let tree = river(&c);
         // 25 ベット -> コール後のポット 150 の半分 = 75 を上乗せ -> 合計 100
         let ip = child(&tree, 0, "bet 25");
         assert_eq!(labels(&tree, ip), ["fold", "call", "raise 100"]);
@@ -242,7 +340,7 @@ mod tests {
     fn min_raise() {
         let mut c = cfg(&[1.0], &[0.1], 3, false);
         c.stack = 1000.0;
-        let tree = build_tree(&c).unwrap();
+        let tree = river(&c);
         // 100 ベットに対する 10% レイズ (上乗せ 30) はミニマムレイズ (上乗せ 100) に切り上げ
         let ip = child(&tree, 0, "bet 100");
         assert_eq!(labels(&tree, ip), ["fold", "call", "raise 200"]);
@@ -250,9 +348,78 @@ mod tests {
 
     #[test]
     fn invalid_config() {
+        let board = parse_cards("Ks7h2d4c9s").unwrap();
         let mut c = cfg(&[0.5], &[1.0], 3, true);
         c.pot = 0.0;
-        assert!(build_tree(&c).is_err());
-        assert!(build_tree(&cfg(&[-0.5], &[1.0], 3, true)).is_err());
+        assert!(build_tree(&c, &board).is_err());
+        assert!(build_tree(&cfg(&[-0.5], &[1.0], 3, true), &board).is_err());
+        let c = cfg(&[0.5], &[1.0], 3, true);
+        assert!(build_tree(&c, &board[..3]).is_err()); // フロップは未対応
+        assert!(build_tree(&c, &[47, 47, 2, 9]).is_err()); // カードの重複
+    }
+
+    #[test]
+    fn turn_tree() {
+        let mut c = cfg(&[0.5], &[1.0], 3, true);
+        c.turn = street(&[0.5], &[]);
+        let t = build_tree(&c, &parse_cards("Ks7h2d4c").unwrap()).unwrap();
+        let tree = &t.nodes;
+        assert_eq!(t.boards.len(), 48);
+        assert_eq!(labels(tree, 0), ["check", "bet 50", "allin 200"]);
+
+        // check-check -> 48 枚のリバー。ポット 100・スタック 200 のリバーが始まる
+        let chance = follow(tree, &["check", "check"]);
+        match &tree[chance] {
+            Node::Chance { cards, children, end, prob } => {
+                assert_eq!(cards.len(), 48);
+                assert!(!cards.contains(&parse_cards("Ks").unwrap()[0]));
+                assert_eq!(*prob, 1.0 / 44.0);
+                assert!(*end > *children.last().unwrap());
+            }
+            other => panic!("chance expected: {other:?}"),
+        }
+        let river_root = child(tree, chance, "9s");
+        assert!(matches!(tree[river_root], Node::Action { player: 0, .. }));
+        assert_eq!(labels(tree, river_root), ["check", "bet 50", "allin 200"]);
+
+        // ターンで 50 ベット -> コール: ポット 200・残りスタック 150 のリバー
+        let r = follow(tree, &["bet 50", "call", "9s"]);
+        assert_eq!(labels(tree, r), ["check", "bet 100", "allin 150"]);
+        // リバーで降りると、ターンで出した 50 も失う
+        let f = follow(tree, &["bet 50", "call", "9s", "bet 100", "fold"]);
+        assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 100.0));
+        let f = follow(tree, &["bet 50", "call", "9s", "check", "bet 100", "fold"]);
+        assert!(matches!(tree[f], Node::Fold { folder: 0, payoff } if payoff == 100.0));
+        // リバーで 100 をコール: 出した額は 150 ずつ
+        let s = follow(tree, &["bet 50", "call", "9s", "bet 100", "call"]);
+        let board_9s = match tree[s] {
+            Node::Showdown { payoff, board_id } => {
+                assert_eq!(payoff, 200.0);
+                board_id
+            }
+            _ => panic!(),
+        };
+        assert_eq!(t.boards[board_9s], parse_cards("Ks7h2d4c9s").unwrap());
+        // 同じリバーカードなら、どの経路でも同じ board_id
+        let s2 = follow(tree, &["check", "check", "9s", "check", "check"]);
+        assert!(matches!(tree[s2], Node::Showdown { payoff, board_id } if payoff == 50.0 && board_id == board_9s));
+
+        // ターンでオールイン -> コール: リバーはベッティングなしでショーダウン
+        let chance = follow(tree, &["allin 200", "call"]);
+        assert!(matches!(tree[child(tree, chance, "9s")], Node::Showdown { payoff, .. } if payoff == 250.0));
+        // どのノードでも、部分木は連続した範囲で、子は昇順に並ぶ
+        for (i, node) in tree.iter().enumerate() {
+            let (children, end) = match node {
+                Node::Action { children, end, .. } | Node::Chance { children, end, .. } => (children, *end),
+                _ => continue,
+            };
+            assert!(children[0] == i + 1 && children.windows(2).all(|w| w[0] < w[1]));
+            assert!(end > *children.last().unwrap() && end <= tree.len());
+        }
+        assert!(matches!(tree[0], Node::Action { end, .. } if end == tree.len()));
+
+        // ターンで降りる
+        let f = follow(tree, &["allin 200", "fold"]);
+        assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 50.0));
     }
 }

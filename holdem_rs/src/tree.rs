@@ -1,4 +1,4 @@
-//! ベッティングツリー (ターン開始またはリバー開始)。
+//! ベッティングツリー (フロップ・ターン・リバーのどこからでも始められる)。
 //!
 //! プレイヤー 0 = OOP (先に行動), 1 = IP。
 //! 利得はゼロサムに直してある: 開始時のポット P は両者が半分ずつ出したものとみなし、
@@ -84,12 +84,15 @@ pub struct TreeConfig {
     pub pot: f64,
     /// 開始時の有効スタック (両者共通)
     pub stack: f64,
+    pub flop: StreetConfig,
     pub turn: StreetConfig,
     pub river: StreetConfig,
     /// 1 ストリートあたりのベット + レイズの回数の上限 (3 なら bet, raise, re-raise まで)
     pub max_bets: usize,
     /// ベット/レイズの選択肢に常にオールインを加える
     pub add_allin: bool,
+    /// ノード数がこれを超えるツリーは作らずにエラーにする (メモリを使い切る前に止めるため)
+    pub max_nodes: usize,
 }
 
 pub struct Tree {
@@ -116,21 +119,32 @@ struct Builder<'a> {
     board: Vec<Card>,
     boards: Vec<Vec<Card>>,
     board_ids: HashMap<u64, usize>,
-    /// range_sym[a][b]: スート a と b を入れ替えても両者のレンジが変わらない
-    range_sym: [[bool; 4]; 4],
+    /// sym[a][b]: ここまでの間ずっと、スート a と b を入れ替えても状況が変わらなかった
+    /// (両者のレンジが変わらず、カードが配られたどの時点のボードでも 2 つのスートのランクが同じ)。
+    /// 途中で一度でも区別がついたスートは、あとでボード上のランクがそろっても、もうまとめられない
+    /// (それまでの戦略がスートによって違っているので、到達確率が対称でなくなっている)
+    sym: [[bool; 4]; 4],
+    /// ノード数が上限を超えたので、作るのをやめた
+    too_big: bool,
 }
 
 impl Builder<'_> {
+    /// 上限を超えていたら true (呼び出し側は、これ以上部分木を作らずに戻る)
+    fn over_limit(&mut self) -> bool {
+        self.too_big |= self.nodes.len() > self.cfg.max_nodes;
+        self.too_big
+    }
+
     fn push(&mut self, node: Node) -> usize {
         self.nodes.push(node);
         self.nodes.len() - 1
     }
 
     fn sizes(&self) -> &StreetConfig {
-        if self.board.len() == 4 {
-            &self.cfg.turn
-        } else {
-            &self.cfg.river
+        match self.board.len() {
+            3 => &self.cfg.flop,
+            4 => &self.cfg.turn,
+            _ => &self.cfg.river,
         }
     }
 
@@ -144,23 +158,19 @@ impl Builder<'_> {
         self.boards.len() - 1
     }
 
-    /// 各スートの代表スート。今のボードで「ボード上のランクが同じ」かつ「入れ替えてもレンジが同じ」
-    /// スート同士は区別する必要がないので、番号の小さい方を代表にする。
-    fn suit_reps(&self) -> [u8; 4] {
+    /// 今のボードでも区別がつかないスートの組だけを残した sym
+    fn narrowed_sym(&self) -> [[bool; 4]; 4] {
         let mut ranks = [0u16; 4];
         for &c in &self.board {
             ranks[(c & 3) as usize] |= 1 << (c >> 2);
         }
-        let mut rep = [0u8, 1, 2, 3];
-        for s in 1..4 {
-            for t in 0..s {
-                if rep[t] as usize == t && ranks[s] == ranks[t] && self.range_sym[s][t] {
-                    rep[s] = t as u8;
-                    break;
-                }
+        let mut sym = self.sym;
+        for s in 0..4 {
+            for t in 0..4 {
+                sym[s][t] &= ranks[s] == ranks[t];
             }
         }
-        rep
+        sym
     }
 
     /// 候補額を「スタックで頭打ち・昇順・重複なし」に整える
@@ -190,7 +200,12 @@ impl Builder<'_> {
             return self.push(Node::Showdown { payoff: self.cfg.pot / 2.0 + invested, board_id });
         }
         let idx = self.push(Node::Fold { folder: 0, payoff: 0.0 }); // 仮置き
-        let suit_rep = self.suit_reps();
+        if self.over_limit() {
+            return idx;
+        }
+        // 区別がつかないスート同士は、番号の小さい方を代表にする
+        let sym = self.narrowed_sym();
+        let suit_rep = [0, 1, 2, 3].map(|s| (0..s).find(|&t| sym[s][t]).unwrap_or(s) as u8);
         let mut cards: Vec<Card> = Vec::new();
         let mut iso: Vec<IsoCard> = Vec::new();
         for card in (0..52u8).filter(|c| !self.board.contains(c)) {
@@ -207,12 +222,14 @@ impl Builder<'_> {
         let prob = 1.0 / (52 - self.board.len() - 4) as f64;
         let all_in = self.cfg.stack - invested <= EPS;
         let mut children = Vec::with_capacity(cards.len());
+        let outer_sym = std::mem::replace(&mut self.sym, sym);
         for &card in &cards {
             self.board.push(card);
             // オールイン済みなら、もうベッティングはない
             children.push(if all_in { self.end_street(invested) } else { self.build_street(invested) });
             self.board.pop();
         }
+        self.sym = outer_sym;
         self.nodes[idx] = Node::Chance { cards, children, iso, end: self.nodes.len(), prob };
         idx
     }
@@ -223,6 +240,9 @@ impl Builder<'_> {
         let opp = 1 - player;
         let half_pot = cfg.pot / 2.0;
         let idx = self.push(Node::Fold { folder: 0, payoff: 0.0 }); // 仮置き
+        if self.over_limit() {
+            return idx;
+        }
         let mut actions = Vec::new();
         let mut children = Vec::new();
 
@@ -269,9 +289,9 @@ impl Builder<'_> {
 
 /// ボードと設定の誤りを調べる
 pub fn validate(cfg: &TreeConfig, board: &[Card]) -> Result<(), String> {
-    if board.len() != 4 && board.len() != 5 {
+    if !(3..=5).contains(&board.len()) {
         return Err(format!(
-            "ボードは 4 枚 (ターン) か 5 枚 (リバー) で指定してください ({} 枚でした)",
+            "ボードは 3 枚 (フロップ)・4 枚 (ターン)・5 枚 (リバー) のどれかで指定してください ({} 枚でした)",
             board.len()
         ));
     }
@@ -286,7 +306,7 @@ pub fn validate(cfg: &TreeConfig, board: &[Card]) -> Result<(), String> {
     if !(cfg.stack >= 0.0) {
         return Err("スタックは 0 以上にしてください".to_string());
     }
-    for st in [&cfg.turn, &cfg.river] {
+    for st in [&cfg.flop, &cfg.turn, &cfg.river] {
         if st.bet_sizes.iter().chain(st.raise_sizes.iter()).flatten().any(|&s| !(s > 0.0)) {
             return Err("ベット/レイズサイズは正の値にしてください".to_string());
         }
@@ -297,8 +317,9 @@ pub fn validate(cfg: &TreeConfig, board: &[Card]) -> Result<(), String> {
 /// スートの対称性を使わない (すべてのカードの部分木を作る) ときの range_sym
 pub const NO_SYMMETRY: [[bool; 4]; 4] = [[false; 4]; 4];
 
-/// ツリーを作る。board が 4 枚ならターンから、5 枚ならリバーから。
-/// range_sym[a][b] が true のスートの組は、ボード上でも区別がつかなければ 1 つにまとめる。
+/// ツリーを作る。board が 3 枚ならフロップから、4 枚ならターンから、5 枚ならリバーから。
+/// range_sym[a][b] (入れ替えても両者のレンジが変わらない) が true のスートの組は、
+/// ボード上でも区別がつかない間、配られるカードを 1 つにまとめる。
 pub fn build_tree(cfg: &TreeConfig, board: &[Card], range_sym: [[bool; 4]; 4]) -> Result<Tree, String> {
     validate(cfg, board)?;
     let mut b = Builder {
@@ -307,9 +328,17 @@ pub fn build_tree(cfg: &TreeConfig, board: &[Card], range_sym: [[bool; 4]; 4]) -
         board: board.to_vec(),
         boards: Vec::new(),
         board_ids: HashMap::new(),
-        range_sym,
+        sym: range_sym,
+        too_big: false,
     };
     b.build_street(0.0);
+    if b.too_big || b.nodes.len() > cfg.max_nodes {
+        return Err(format!(
+            "ツリーが大きすぎます (ノード数が {} を超えました)。\
+             ベット/レイズサイズの数か max_bets を減らしてください",
+            cfg.max_nodes
+        ));
+    }
     Ok(Tree { nodes: b.nodes, boards: b.boards })
 }
 
@@ -323,7 +352,17 @@ mod tests {
     }
 
     fn cfg(bets: &[f64], raises: &[f64], max_bets: usize, add_allin: bool) -> TreeConfig {
-        TreeConfig { pot: 100.0, stack: 200.0, turn: street(bets, raises), river: street(bets, raises), max_bets, add_allin }
+        let st = street(bets, raises);
+        TreeConfig {
+            pot: 100.0,
+            stack: 200.0,
+            flop: st.clone(),
+            turn: st.clone(),
+            river: st,
+            max_bets,
+            add_allin,
+            max_nodes: usize::MAX,
+        }
     }
 
     fn river(c: &TreeConfig) -> Vec<Node> {
@@ -417,8 +456,20 @@ mod tests {
         assert!(build_tree(&c, &board, NO_SYMMETRY).is_err());
         assert!(build_tree(&cfg(&[-0.5], &[1.0], 3, true), &board, NO_SYMMETRY).is_err());
         let c = cfg(&[0.5], &[1.0], 3, true);
-        assert!(build_tree(&c, &board[..3], NO_SYMMETRY).is_err()); // フロップは未対応
+        assert!(build_tree(&c, &board[..2], NO_SYMMETRY).is_err()); // 2 枚では始められない
+        assert!(build_tree(&c, &[0, 1, 2, 3, 4, 5], NO_SYMMETRY).is_err());
         assert!(build_tree(&c, &[47, 47, 2, 9], NO_SYMMETRY).is_err()); // カードの重複
+
+        // ノード数の上限: ちょうど足りれば作れて、1 つでも足りなければエラー (途中でやめる)
+        let flop = parse_cards("Ks7h2d").unwrap();
+        let n = build_tree(&c, &flop, NO_SYMMETRY).unwrap().nodes.len();
+        let mut limited = c.clone();
+        limited.max_nodes = n;
+        assert_eq!(build_tree(&limited, &flop, NO_SYMMETRY).unwrap().nodes.len(), n);
+        limited.max_nodes = n - 1;
+        assert!(build_tree(&limited, &flop, NO_SYMMETRY).is_err());
+        limited.max_nodes = 1000;
+        assert!(build_tree(&limited, &flop, NO_SYMMETRY).err().unwrap().contains("1000"));
     }
 
     #[test]
@@ -471,7 +522,15 @@ mod tests {
         // ターンでオールイン -> コール: リバーはベッティングなしでショーダウン
         let chance = follow(tree, &["allin 200", "call"]);
         assert!(matches!(tree[child(tree, chance, "9s")], Node::Showdown { payoff, .. } if payoff == 250.0));
-        // どのノードでも、部分木は連続した範囲で、子は昇順に並ぶ
+        assert_contiguous(tree);
+
+        // ターンで降りる
+        let f = follow(tree, &["allin 200", "fold"]);
+        assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 50.0));
+    }
+
+    /// どのノードでも、部分木は連続した範囲で、子は昇順に並ぶ
+    fn assert_contiguous(tree: &[Node]) {
         for (i, node) in tree.iter().enumerate() {
             let (children, end) = match node {
                 Node::Action { children, end, .. } | Node::Chance { children, end, .. } => (children, *end),
@@ -481,10 +540,124 @@ mod tests {
             assert!(end > *children.last().unwrap() && end <= tree.len());
         }
         assert!(matches!(tree[0], Node::Action { end, .. } if end == tree.len()));
+    }
 
-        // ターンで降りる
-        let f = follow(tree, &["allin 200", "fold"]);
-        assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 50.0));
+    #[test]
+    fn flop_tree() {
+        let mut c = cfg(&[0.5], &[1.0], 2, true);
+        c.flop = street(&[0.25], &[]);
+        c.turn = street(&[0.5], &[]);
+        let t = build_tree(&c, &parse_cards("Ks7h2d").unwrap(), NO_SYMMETRY).unwrap();
+        let tree = &t.nodes;
+        // 最終ボードは、残り 49 枚から 2 枚を選ぶ組み合わせ (配られる順番は区別しない)
+        assert_eq!(t.boards.len(), 49 * 48 / 2);
+        assert_eq!(labels(tree, 0), ["check", "bet 25", "allin 200"]);
+
+        // check-check -> 49 枚のターン (相手の手札 2 枚と自分の 2 枚を除く 45 枚から一様)
+        let chance = follow(tree, &["check", "check"]);
+        match &tree[chance] {
+            Node::Chance { cards, iso, prob, .. } => {
+                assert_eq!((cards.len(), iso.len()), (49, 0));
+                assert_eq!(*prob, 1.0 / 45.0);
+            }
+            other => panic!("chance expected: {other:?}"),
+        }
+        // ターンはターン用のサイズ
+        let turn_root = child(tree, chance, "4c");
+        assert_eq!(labels(tree, turn_root), ["check", "bet 50", "allin 200"]);
+        // その先のリバーは 48 枚 (1/44)。ターンカードは含まない
+        match &tree[follow(tree, &["check", "check", "4c", "check", "check"])] {
+            Node::Chance { cards, prob, .. } => {
+                assert_eq!(cards.len(), 48);
+                assert_eq!(*prob, 1.0 / 44.0);
+                assert!(!cards.contains(&parse_cards("4c").unwrap()[0]));
+            }
+            other => panic!("chance expected: {other:?}"),
+        }
+
+        // フロップ 25 -> コール (ポット 150・残り 175)、ターン 75 -> コール (ポット 300・残り 100)
+        let line = ["bet 25", "call", "4c", "bet 75", "call", "9s"];
+        let river_root = follow(tree, &line);
+        assert_eq!(labels(tree, river_root), ["check", "allin 100"]);
+        // リバーで降りると、フロップとターンで出した 100 も失う
+        let f = follow(tree, &[&line[..], &["allin 100", "fold"]].concat());
+        assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 150.0));
+        let s1 = follow(tree, &[&line[..], &["check", "check"]].concat());
+        let board = match tree[s1] {
+            Node::Showdown { payoff, board_id } => {
+                assert_eq!(payoff, 150.0);
+                board_id
+            }
+            _ => panic!(),
+        };
+        // ターンとリバーが逆の順に出ても、同じ 5 枚なら同じ board_id
+        let s2 = follow(tree, &["check", "check", "9s", "check", "check", "4c", "check", "check"]);
+        assert!(matches!(tree[s2], Node::Showdown { payoff, board_id } if payoff == 50.0 && board_id == board));
+
+        // フロップでオールイン -> コール: ターンもリバーもベッティングなしでショーダウン
+        let chance = follow(tree, &["allin 200", "call"]);
+        let river_chance = child(tree, chance, "4c");
+        assert!(matches!(&tree[river_chance], Node::Chance { cards, .. } if cards.len() == 48));
+        assert!(matches!(tree[child(tree, river_chance, "9s")], Node::Showdown { payoff, .. } if payoff == 250.0));
+        // ターンでオールイン -> コール
+        let chance = follow(tree, &["check", "check", "4c", "allin 200", "call"]);
+        assert!(matches!(tree[child(tree, chance, "9s")], Node::Showdown { payoff, .. } if payoff == 250.0));
+
+        assert_contiguous(tree);
+    }
+
+    /// (代表カードの枚数, まとめられたカードの枚数)
+    fn sizes_at(tree: &[Node], chance: usize) -> (usize, usize) {
+        match &tree[chance] {
+            Node::Chance { cards, iso, children, .. } => {
+                assert_eq!(cards.len(), children.len());
+                (cards.len(), iso.len())
+            }
+            other => panic!("chance expected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flop_suit_isomorphism() {
+        const ALL: [[bool; 4]; 4] = [[true; 4]; 4];
+        let c = cfg(&[0.5], &[], 1, false);
+        let build = |board: &str, sym| build_tree(&c, &parse_cards(board).unwrap(), sym).unwrap();
+        // ターンカード -> その下のリバーの (代表, まとめ)
+        let river_sizes = |t: &Tree, turn: &str| sizes_at(&t.nodes, follow(&t.nodes, &["check", "check", turn, "check", "check"]));
+
+        // モノトーンのフロップ: クラブ・ダイヤ・ハートは同じ。ターンはスペード 10 枚 + クラブ 13 枚
+        let t = build("Ks7s2s", ALL);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (23, 26));
+        // ターンもスペード: 3 スートはまだ同じ (スペード 9 枚 + クラブ 13 枚)
+        assert_eq!(river_sizes(&t, "9s"), (22, 26));
+        // ターンがクラブ: クラブは別になるが、ダイヤとハートは同じまま (ハートの 13 枚をまとめる)
+        assert_eq!(river_sizes(&t, "9c"), (35, 13));
+        assert_contiguous(&t.nodes);
+
+        // 2 トーンのフロップ: クラブとダイヤが同じ
+        let t = build("Ks7s2h", ALL);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (36, 13));
+        assert_eq!(river_sizes(&t, "9c"), (48, 0)); // クラブが出たので、もうダイヤと区別がつく
+        assert_eq!(river_sizes(&t, "9h"), (35, 13));
+
+        // 3 スートのフロップは、ターンもリバーもまとめられない
+        let t = build("Ks7h2d", ALL);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (49, 0));
+        assert_eq!(river_sizes(&t, "9c"), (48, 0));
+
+        // フロップで区別がついていたスートは、ターンでボード上のランクがそろっても、まとめない。
+        // (Ks7sKh のフロップではスペードだけフラッシュドローがあり、戦略がスートで違っている)
+        let t = build("Ks7sKh", ALL);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (36, 13));
+        assert_eq!(river_sizes(&t, "7h"), (35, 13)); // クラブとダイヤだけ
+        // 同じ 4 枚でもターンから始めるなら、スペードとハートもまとめられる
+        let t = build("Ks7sKh7h", ALL);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (24, 24));
+
+        // レンジが対称でなければまとめない
+        let t = build("Ks7s2s", NO_SYMMETRY);
+        assert_eq!(sizes_at(&t.nodes, follow(&t.nodes, &["check", "check"])), (49, 0));
+        assert_eq!(river_sizes(&t, "9c"), (48, 0));
     }
 
     /// チャンスノードごとの (代表カードの枚数, まとめられたカードの枚数)

@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 
 use crate::cards::{card_to_string, parse_cards};
 use crate::range::Range;
-use crate::solver::Game;
+use crate::solver::{Game, NODE_BYTES};
 use crate::tree::{StreetConfig, TreeConfig};
 
 fn value_error(msg: String) -> PyErr {
@@ -39,20 +39,23 @@ struct Solver {
 
 #[pymethods]
 impl Solver {
-    /// board が 4 枚ならターンから、5 枚ならリバーから解く。
+    /// board が 3 枚ならフロップから、4 枚ならターンから、5 枚ならリバーから解く。
     ///
     /// bet_sizes / raise_sizes はポットに対する割合 (0.5 = ハーフポット) で、リバー用。
-    /// turn_* を省略するとリバーと同じサイズ、ip_* を省略すると同じストリートの OOP と同じサイズを使う。
+    /// turn_* を省略するとリバーと同じサイズ、flop_* を省略するとターンと同じサイズ、
+    /// ip_* を省略すると同じストリートの OOP と同じサイズを使う。
     /// max_memory_gb を指定すると、必要なメモリがそれを超えるときにエラーにする。
     /// compress = True で学習データを 16 bit に圧縮する (メモリ半分。精度は少し落ちる)。
-    /// isomorphism = False にすると、スートが違うだけのリバーカードをまとめない (検証用)。
+    /// isomorphism = False にすると、スートが違うだけのカードをまとめない (検証用)。
     #[new]
     #[pyo3(signature = (board, oop_range, ip_range, pot=100.0, stack=100.0, bet_sizes=vec![0.5, 1.0],
                         raise_sizes=vec![1.0], max_bets=3, add_allin=true,
                         ip_bet_sizes=None, ip_raise_sizes=None,
                         turn_bet_sizes=None, turn_raise_sizes=None,
                         ip_turn_bet_sizes=None, ip_turn_raise_sizes=None, max_memory_gb=None,
-                        compress=false, isomorphism=true))]
+                        compress=false, isomorphism=true,
+                        flop_bet_sizes=None, flop_raise_sizes=None,
+                        ip_flop_bet_sizes=None, ip_flop_raise_sizes=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         board: &str,
@@ -73,15 +76,27 @@ impl Solver {
         max_memory_gb: Option<f64>,
         compress: bool,
         isomorphism: bool,
+        flop_bet_sizes: Option<Vec<f64>>,
+        flop_raise_sizes: Option<Vec<f64>>,
+        ip_flop_bet_sizes: Option<Vec<f64>>,
+        ip_flop_raise_sizes: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         let board = parse_cards(board).map_err(value_error)?;
         let oop = Range::parse(oop_range).map_err(value_error)?;
         let ip = Range::parse(ip_range).map_err(value_error)?;
         let turn_bet = turn_bet_sizes.unwrap_or_else(|| bet_sizes.clone());
         let turn_raise = turn_raise_sizes.unwrap_or_else(|| raise_sizes.clone());
+        let flop_bet = flop_bet_sizes.unwrap_or_else(|| turn_bet.clone());
+        let flop_raise = flop_raise_sizes.unwrap_or_else(|| turn_raise.clone());
+        // ツリーだけで上限を超えるほど大きいなら、作っている途中でやめる
+        let max_bytes = max_memory_gb.map(|gb| gb * (1u64 << 30) as f64);
         let cfg = TreeConfig {
             pot,
             stack,
+            flop: StreetConfig {
+                bet_sizes: [flop_bet.clone(), ip_flop_bet_sizes.unwrap_or(flop_bet)],
+                raise_sizes: [flop_raise.clone(), ip_flop_raise_sizes.unwrap_or(flop_raise)],
+            },
             turn: StreetConfig {
                 bet_sizes: [turn_bet.clone(), ip_turn_bet_sizes.unwrap_or(turn_bet)],
                 raise_sizes: [turn_raise.clone(), ip_turn_raise_sizes.unwrap_or(turn_raise)],
@@ -92,6 +107,7 @@ impl Solver {
             },
             max_bets,
             add_allin,
+            max_nodes: max_bytes.map_or(usize::MAX, |b| (b / NODE_BYTES as f64) as usize),
         };
         let game = Game::new(&board, [&oop, &ip], &cfg, isomorphism).map_err(value_error)?;
         let gb = game.memory_bytes(compress) as f64 / (1u64 << 30) as f64;
@@ -100,7 +116,7 @@ impl Solver {
                 let hint = if compress { "" } else { "圧縮を有効にするか、" };
                 return Err(value_error(format!(
                     "メモリが約 {gb:.1} GB 必要で、上限 {limit} GB を超えます。\
-                     {hint}ベット/レイズサイズを減らすか、レンジを狭くしてください"
+                     {hint}ベット/レイズサイズの数を減らすか、レンジを狭くしてください"
                 )));
             }
         }
@@ -150,7 +166,7 @@ impl Solver {
         self.solver.game.num_action_nodes()
     }
 
-    /// 学習用データのメモリ使用量 (MB)
+    /// 必要なメモリの見積もり (学習用データ + ツリー、MB)
     #[getter]
     fn memory_mb(&self) -> f64 {
         self.solver.game.memory_bytes(self.compress) as f64 / (1u64 << 20) as f64
@@ -162,11 +178,13 @@ impl Solver {
         self.compress
     }
 
-    /// ターンから解くとき: (部分木を作ったリバーカードの枚数, スートの対称性でまとめて省いた枚数)。
-    /// リバーから解くときは None
+    /// スートの対称性でどれだけ計算が減ったか: [(ストリート, 実際に計算する数, まとめない場合の数)]。
+    ///   フロップから: [("turn", ターンカードの枚数, 49), ("river", ターンとリバーのカードの組の数, 2352)]
+    ///   ターンから  : [("river", リバーカードの枚数, 48)]
+    ///   リバーから  : []
     #[getter]
-    fn river_cards(&self) -> Option<(usize, usize)> {
-        self.solver.game.chance_summary()
+    fn runouts(&self) -> Vec<(&'static str, usize, usize)> {
+        self.solver.game.runout_summary()
     }
 
     /// player (0 = OOP, 1 = IP) のハンド一覧

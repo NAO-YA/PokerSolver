@@ -1,28 +1,34 @@
 """
-ホールデムのポストフロップソルバー (ヘッズアップ・ノーリミット、ターンまたはリバーから)
+ホールデムのポストフロップソルバー (ヘッズアップ・ノーリミット、フロップ・ターン・リバーのどこからでも)
 
 ボード・両者のレンジ・ポット・スタック・ベットサイズを与えると、ナッシュ均衡戦略を CFR で求める。
-ボードが 4 枚ならターンから、5 枚ならリバーから解く。
+ボードが 3 枚ならフロップから、4 枚ならターンから、5 枚ならリバーから解く。
 計算は Rust 製の holdem_rs が行う (ビルド方法は README.md)。
 
 使い方:
   python3 holdem_solver.py                         # サンプルのリバーを解く
   python3 holdem_solver.py --board "Qs Jh 6d 3c"   # 同じ状況をターンから解く
+  python3 holdem_solver.py --board "Qs Jh 6d" --compress   # フロップから解く (40 秒〜1 分。メモリ約 0.5 GB)
   python3 holdem_solver.py --board "Ks7h2d4c" --oop "QQ-88,AKs,AQs" --ip "AA-TT,KQs" \\
       --pot 100 --stack 200 --bet-sizes 33,75 --raise-sizes 100 --turn-bet-sizes 50
-  python3 holdem_solver.py --board "Ks 7s 2h 4h" --compress   # 学習データを 16 bit に圧縮 (メモリ半分)
+
+ベットサイズはストリートごとに変えられる (省略すると、フロップはターンと、ターンはリバーと同じ):
+  --flop-bet-sizes 33 --turn-bet-sizes 66 --bet-sizes 50,100
 
 結果の見方 (--path で見る場所を指定。行動とカードをカンマで区切る):
   --path "check,bet 50"            # check -> bet 50 を受けた OOP の戦略
-  --path "check,check"             # (ターンから解いたとき) リバーカードごとのまとめ
-  --path "check,check,9s"          # リバーに 9s が出たときの OOP の戦略
+  --path "check,check"             # (フロップ/ターンから解いたとき) 次のカードごとのまとめ
+  --path "check,check,9s"          # 次のカードが 9s のときの OOP の戦略
   --path "bet 50,call,9s,check"    # その先の IP の戦略
+  --path "check,check,9s,check,check,2d"   # (フロップから) ターン 9s、リバー 2d
   --combos                         # 169 分類でまとめず、コンボ単位で表示
 
 レンジの書式 (カンマ区切り、":重み" を付けられる):
   AA, AKs, AKo, AK, AhKh, TT+, ATs+, QQ-99, A5s-A2s, T9s-76s, AQs:0.5
 
 期待値 (EV) は「開始時点からのチップの増減」で、ポットを取ると +ポット。
+フロップからの計算は重い (ターンからの約 100 倍)。レンジを狭く、ベットサイズを少なくし、--compress を付けるとよい。
+Ctrl-C で止めると、そこまでの結果を表示する。
 """
 import argparse
 import math
@@ -170,13 +176,27 @@ def print_runouts(solver, path):
     print(f'カードを指定すると詳しく見られます: --path "{",".join(path + [cards[0]])}"\n')
 
 
+def print_runouts_summary(runouts, isomorphism: bool):
+    """スートの対称性で、配られるカードの場合分けがどれだけ減ったかを表示する"""
+    if not runouts or not isomorphism:
+        return
+    names = {"turn": "ターンカード", "river": "リバーカード"}
+    if len(runouts) == 2:
+        names["river"] = "ターンとリバーの組"
+    if all(used == total for _, used, total in runouts):
+        print("スートの入れ替えで同じになるカードがないので、すべての場合を計算")
+        return
+    parts = [f"{names[street]} {total} 通り → {used} 通り" for street, used, total in runouts]
+    print("スートが違うだけの場合をまとめて計算: " + "、".join(parts))
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="ホールデムのポストフロップソルバー (ターン/リバー)",
+        description="ホールデムのポストフロップソルバー (フロップ/ターン/リバー)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument("--board", default=DEFAULT_BOARD, help="ボード。4 枚ならターンから、5 枚ならリバーから解く")
+    parser.add_argument("--board", default=DEFAULT_BOARD, help="ボード。3 枚ならフロップ、4 枚ならターン、5 枚ならリバーから解く")
     parser.add_argument("--oop", default=DEFAULT_OOP, help="OOP (先に行動する側) のレンジ")
     parser.add_argument("--ip", default=DEFAULT_IP, help="IP (後に行動する側) のレンジ")
     parser.add_argument("--pot", type=float, default=100.0, help="開始時のポット")
@@ -189,16 +209,20 @@ def main():
     parser.add_argument("--ip-raise-sizes", default=None, help="IP だけ別のサイズにする場合 (リバーのレイズ)")
     parser.add_argument("--ip-turn-bet-sizes", default=None, help="IP だけ別のサイズにする場合 (ターンのベット)")
     parser.add_argument("--ip-turn-raise-sizes", default=None, help="IP だけ別のサイズにする場合 (ターンのレイズ)")
+    parser.add_argument("--flop-bet-sizes", default=None, help="フロップのベットサイズ (省略時はターンと同じ)")
+    parser.add_argument("--flop-raise-sizes", default=None, help="フロップのレイズサイズ (省略時はターンと同じ)")
+    parser.add_argument("--ip-flop-bet-sizes", default=None, help="IP だけ別のサイズにする場合 (フロップのベット)")
+    parser.add_argument("--ip-flop-raise-sizes", default=None, help="IP だけ別のサイズにする場合 (フロップのレイズ)")
     parser.add_argument("--max-bets", type=int, default=3, help="1 ストリートあたりのベット + レイズの回数の上限")
     parser.add_argument("--no-allin", action="store_true", help="オールインを選択肢に自動で加えない")
     parser.add_argument("--iters", type=int, default=5000, help="反復回数の上限")
     parser.add_argument("--target", type=float, default=None,
-                        help="ここまで下がったら止める (ポットに対する %%)。既定はリバー 0.02、ターン 0.1")
+                        help="ここまで下がったら止める (ポットに対する %%)。既定はリバー 0.02、ターン 0.1、フロップ 0.3")
     parser.add_argument("--max-memory-gb", type=float, default=8.0, help="これより多くのメモリが必要ならやめる")
     parser.add_argument("--compress", action="store_true",
                         help="学習データを 16 bit に圧縮する (メモリ半分。1 反復は 1〜3 割遅くなる)")
     parser.add_argument("--no-isomorphism", action="store_true",
-                        help="スートが違うだけのリバーカードをまとめない (検証用。遅くなる)")
+                        help="スートが違うだけのカードをまとめない (検証用。遅くなる)")
     parser.add_argument("--path", default="", help='詳しく見る場所 (例: "check,bet 50" / "check,check,9s")')
     parser.add_argument("--combos", action="store_true", help="コンボ単位で表示する")
     args = parser.parse_args()
@@ -220,6 +244,10 @@ def main():
             turn_raise_sizes=percent_list(args.turn_raise_sizes),
             ip_turn_bet_sizes=percent_list(args.ip_turn_bet_sizes),
             ip_turn_raise_sizes=percent_list(args.ip_turn_raise_sizes),
+            flop_bet_sizes=percent_list(args.flop_bet_sizes),
+            flop_raise_sizes=percent_list(args.flop_raise_sizes),
+            ip_flop_bet_sizes=percent_list(args.ip_flop_bet_sizes),
+            ip_flop_raise_sizes=percent_list(args.ip_flop_raise_sizes),
             max_memory_gb=args.max_memory_gb,
             compress=args.compress,
             isomorphism=not args.no_isomorphism,
@@ -231,36 +259,39 @@ def main():
     except ValueError as e:
         raise SystemExit(f"エラー: {e}")
 
-    street = "ターン" if len(solver.board) == 4 else "リバー"
-    target = args.target if args.target is not None else (0.1 if street == "ターン" else 0.02)
+    street = {3: "フロップ", 4: "ターン", 5: "リバー"}[len(solver.board)]
+    target = args.target if args.target is not None else {3: 0.3, 4: 0.1, 5: 0.02}[len(solver.board)]
     print(f"ボード: {' '.join(solver.board)} ({street}から)   ポット: {args.pot:g}   スタック: {args.stack:g}")
+    memory = f"{solver.memory_mb / 1024:.2f} GB" if solver.memory_mb >= 1024 else f"{solver.memory_mb:.1f} MB"
     print(
         f"OOP {len(solver.hands(0))} コンボ / IP {len(solver.hands(1))} コンボ / "
-        f"手番ノード {solver.num_action_nodes} 個 / メモリ {solver.memory_mb:.1f} MB"
+        f"手番ノード {solver.num_action_nodes} 個 / メモリ 約 {memory}"
         + (" (16 bit 圧縮)" if solver.compressed else "")
     )
-    if solver.river_cards is not None:
-        kept, merged = solver.river_cards
-        if merged:
-            print(f"リバーカード 48 枚のうち {merged} 枚は、スートが違うだけの {kept} 枚のどれかと同じ結果になるので計算を省略")
-        elif not args.no_isomorphism:
-            print("リバーカード 48 枚をすべて計算 (このボードとレンジでは、スートの入れ替えで同じになるカードがない)")
+    print_runouts_summary(solver.runouts, not args.no_isomorphism)
 
     # 少しずつ解いて、時間がかかるときは途中経過を表示する
     start = last_report = time.perf_counter()
     exploitability = math.inf
-    while solver.iterations < args.iters and exploitability > target:
-        exploitability = solver.solve(min(10, args.iters - solver.iterations))
-        now = time.perf_counter()
-        if now - last_report > 2.0:
-            print(f"  反復 {solver.iterations} 回: {exploitability:.3f}% ({now - start:.0f} 秒)", file=sys.stderr)
-            last_report = now
+    interrupted = False
+    try:
+        while solver.iterations < args.iters and exploitability > target:
+            exploitability = solver.solve(min(10, args.iters - solver.iterations))
+            now = time.perf_counter()
+            if now - last_report > 2.0:
+                print(f"  反復 {solver.iterations} 回: {exploitability:.3f}% ({now - start:.0f} 秒)", file=sys.stderr)
+                last_report = now
+    except KeyboardInterrupt:
+        interrupted = True
+        print("  中断しました。ここまでの結果を表示します", file=sys.stderr)
+        exploitability = solver.exploitability()
     elapsed = time.perf_counter() - start
     oop_ev, ip_ev = solver.ev()
 
     print(f"反復 {solver.iterations} 回 ({elapsed:.2f} 秒)   エクスプロイタビリティ: ポットの {exploitability:.3f}%")
     if exploitability > target:
-        print(f"  (目標 {target}% に届いていません。--iters を増やしてください)")
+        hint = "途中で止めたため" if interrupted else "--iters を増やしてください"
+        print(f"  (目標 {target}% に届いていません。{hint})")
     print(f"期待値: OOP {oop_ev:.2f} / IP {ip_ev:.2f}\n")
 
     if kind == "chance":

@@ -91,6 +91,12 @@ pub struct TreeConfig {
     pub max_bets: usize,
     /// ベット/レイズの選択肢に常にオールインを加える
     pub add_allin: bool,
+    /// フロップで OOP にチェックされた IP は、必ずベットする (チェックを選択肢から外す)。
+    /// IP のレンジ全体で CB を打つ簡易化戦略を調べるためのもの。フロップから解くときだけ使える
+    pub force_cbet: bool,
+    /// OOP はフロップで自分からベットしない (ドンクベットを選択肢から外す。チェックレイズはできる)。
+    /// フロップから解くときだけ使える
+    pub no_donk: bool,
     /// ノード数がこれを超えるツリーは作らずにエラーにする (メモリを使い切る前に止めるため)
     pub max_nodes: usize,
 }
@@ -266,20 +272,29 @@ impl Builder<'_> {
                 }
             }
         } else {
-            actions.push(Action::Check);
-            if player == 0 {
-                children.push(self.build_action(st, 1, commit, num_bets, 0.0));
-            } else {
-                children.push(self.end_street(st.invested));
-            }
-            if cfg.max_bets > 0 && st.stack > EPS {
+            let flop = self.board.len() == 3;
+            let no_donk = cfg.no_donk && flop && player == 0;
+            let bets = if cfg.max_bets > 0 && st.stack > EPS && !no_donk {
                 let candidates = self.sizes().bet_sizes[player].iter().map(|f| f * st.pot).collect();
-                for amount in self.clean_sizes(candidates, 0.0, st.stack) {
-                    let mut next = commit;
-                    next[player] = amount;
-                    actions.push(if amount >= st.stack - EPS { Action::AllIn(amount) } else { Action::Bet(amount) });
-                    children.push(self.build_action(st, opp, next, 1, amount));
+                self.clean_sizes(candidates, 0.0, st.stack)
+            } else {
+                Vec::new()
+            };
+            // force_cbet: フロップでチェックされた IP はチェックできない (ベットの選択肢がある限り)
+            let force_bet = cfg.force_cbet && flop && player == 1 && !bets.is_empty();
+            if !force_bet {
+                actions.push(Action::Check);
+                if player == 0 {
+                    children.push(self.build_action(st, 1, commit, num_bets, 0.0));
+                } else {
+                    children.push(self.end_street(st.invested));
                 }
+            }
+            for amount in bets {
+                let mut next = commit;
+                next[player] = amount;
+                actions.push(if amount >= st.stack - EPS { Action::AllIn(amount) } else { Action::Bet(amount) });
+                children.push(self.build_action(st, opp, next, 1, amount));
             }
         }
         self.nodes[idx] = Node::Action { player, actions, children, end: self.nodes.len() };
@@ -309,6 +324,17 @@ pub fn validate(cfg: &TreeConfig, board: &[Card]) -> Result<(), String> {
     for st in [&cfg.flop, &cfg.turn, &cfg.river] {
         if st.bet_sizes.iter().chain(st.raise_sizes.iter()).flatten().any(|&s| !(s > 0.0)) {
             return Err("ベット/レイズサイズは正の値にしてください".to_string());
+        }
+    }
+    if (cfg.force_cbet || cfg.no_donk) && board.len() != 3 {
+        return Err("force_cbet / no_donk はフロップ (ボード 3 枚) から解くときだけ使えます".to_string());
+    }
+    if cfg.force_cbet {
+        let has_bet = cfg.max_bets > 0 && cfg.stack > EPS && (cfg.add_allin || !cfg.flop.bet_sizes[1].is_empty());
+        if !has_bet {
+            return Err("force_cbet には、IP がフロップで打てるベットが 1 つ以上必要です \
+                        (フロップのベットサイズ・max_bets・スタックを確認してください)"
+                .to_string());
         }
     }
     Ok(())
@@ -361,6 +387,8 @@ mod tests {
             river: st,
             max_bets,
             add_allin,
+            force_cbet: false,
+            no_donk: false,
             max_nodes: usize::MAX,
         }
     }
@@ -604,6 +632,98 @@ mod tests {
         assert!(matches!(tree[child(tree, chance, "9s")], Node::Showdown { payoff, .. } if payoff == 250.0));
 
         assert_contiguous(tree);
+    }
+
+    /// force_cbet: フロップでチェックされた IP だけがチェックできなくなる
+    #[test]
+    fn force_cbet() {
+        let flop = parse_cards("Ks7h2d").unwrap();
+        let mut c = cfg(&[0.5], &[1.0], 2, false);
+        c.flop = street(&[0.25, 0.75], &[1.0]);
+        let plain = build_tree(&c, &flop, NO_SYMMETRY).unwrap().nodes.len();
+        c.force_cbet = true;
+        let t = build_tree(&c, &flop, NO_SYMMETRY).unwrap();
+        let tree = &t.nodes;
+        // OOP は今までどおり (ドンクもできる)
+        assert_eq!(labels(tree, 0), ["check", "bet 25", "bet 75"]);
+        // チェックされた IP は必ずベット。サイズは選べる
+        let ip = child(tree, 0, "check");
+        assert_eq!(labels(tree, ip), ["bet 25", "bet 75"]);
+        // OOP はそのベットに、今までどおりフォールド・コール・レイズできる
+        assert_eq!(labels(tree, child(tree, ip, "bet 25")), ["fold", "call", "raise 175"]);
+        // ドンクベットを受けた IP は変わらない
+        assert_eq!(labels(tree, child(tree, 0, "bet 25")), ["fold", "call", "raise 175"]);
+        // ターン以降は IP もチェックできる
+        let turn_root = follow(tree, &["check", "bet 25", "call", "4c"]);
+        assert_eq!(labels(tree, turn_root), ["check", "bet 75"]);
+        assert_eq!(labels(tree, child(tree, turn_root, "check")), ["check", "bet 75"]);
+        // check-check の部分木 (ターン 49 枚ぶん) がなくなるので、木は小さくなる
+        assert!(tree.len() < plain, "{} vs {plain}", tree.len());
+        assert_contiguous(tree);
+
+        // オールインが選択肢にあれば、それも「ベット」として残る
+        c.add_allin = true;
+        let t = build_tree(&c, &flop, NO_SYMMETRY).unwrap();
+        assert_eq!(labels(&t.nodes, child(&t.nodes, 0, "check")), ["bet 25", "bet 75", "allin 200"]);
+        // IP のフロップのサイズが空でも、オールインがあれば使える
+        c.flop = street(&[], &[]);
+        let t = build_tree(&c, &flop, NO_SYMMETRY).unwrap();
+        assert_eq!(labels(&t.nodes, child(&t.nodes, 0, "check")), ["allin 200"]);
+    }
+
+    /// no_donk: フロップの OOP の最初の手番だけ、ベットできなくなる
+    #[test]
+    fn no_donk() {
+        let flop = parse_cards("Ks7h2d").unwrap();
+        let mut c = cfg(&[0.5], &[1.0], 2, true);
+        c.no_donk = true;
+        let t = build_tree(&c, &flop, NO_SYMMETRY).unwrap();
+        let tree = &t.nodes;
+        // オールインのドンクもできない
+        assert_eq!(labels(tree, 0), ["check"]);
+        // IP は今までどおりで、OOP はチェックレイズできる
+        let ip = child(tree, 0, "check");
+        assert_eq!(labels(tree, ip), ["check", "bet 50", "allin 200"]);
+        assert_eq!(labels(tree, child(tree, ip, "bet 50")), ["fold", "call", "allin 200"]);
+        // ターン以降は OOP からベットできる
+        assert_eq!(labels(tree, follow(tree, &["check", "check", "4c"])), ["check", "bet 50", "allin 200"]);
+        assert_eq!(labels(tree, follow(tree, &["check", "bet 50", "call", "4c"])), ["check", "bet 100", "allin 150"]);
+        assert_contiguous(tree);
+
+        // 両方: フロップは「OOP チェック → IP ベット」で始まる
+        c.force_cbet = true;
+        let t = build_tree(&c, &flop, NO_SYMMETRY).unwrap();
+        assert_eq!(labels(&t.nodes, 0), ["check"]);
+        assert_eq!(labels(&t.nodes, child(&t.nodes, 0, "check")), ["bet 50", "allin 200"]);
+        assert_contiguous(&t.nodes);
+    }
+
+    #[test]
+    fn forced_flop_options_need_a_flop_and_a_bet() {
+        let flop = parse_cards("Ks7h2d").unwrap();
+        let turn = parse_cards("Ks7h2d4c").unwrap();
+        for (force_cbet, no_donk) in [(true, false), (false, true)] {
+            let mut c = cfg(&[0.5], &[1.0], 2, true);
+            (c.force_cbet, c.no_donk) = (force_cbet, no_donk);
+            assert!(build_tree(&c, &flop, NO_SYMMETRY).is_ok());
+            assert!(build_tree(&c, &turn, NO_SYMMETRY).err().unwrap().contains("フロップ"));
+        }
+        // IP がフロップで打てるベットがないと、必ずベットさせることはできない
+        let mut c = cfg(&[0.5], &[1.0], 2, false);
+        c.force_cbet = true;
+        assert!(build_tree(&c, &flop, NO_SYMMETRY).is_ok());
+        let mut no_size = c.clone();
+        no_size.flop = street(&[], &[]);
+        assert!(build_tree(&no_size, &flop, NO_SYMMETRY).is_err());
+        let mut no_bets = c.clone();
+        no_bets.max_bets = 0;
+        assert!(build_tree(&no_bets, &flop, NO_SYMMETRY).is_err());
+        let mut no_stack = c.clone();
+        no_stack.stack = 0.0;
+        assert!(build_tree(&no_stack, &flop, NO_SYMMETRY).is_err());
+        // OOP のサイズだけ空なのはかまわない
+        c.flop.bet_sizes[0].clear();
+        assert!(build_tree(&c, &flop, NO_SYMMETRY).is_ok());
     }
 
     /// (代表カードの枚数, まとめられたカードの枚数)

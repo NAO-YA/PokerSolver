@@ -1058,7 +1058,18 @@ mod tests {
     /// どのストリートでも同じサイズを使う設定
     fn config(pot: f64, stack: f64, bets: &[f64], raises: &[f64], max_bets: usize, add_allin: bool) -> TreeConfig {
         let st = street(bets, raises);
-        TreeConfig { pot, stack, flop: st.clone(), turn: st.clone(), river: st, max_bets, add_allin, max_nodes: usize::MAX }
+        TreeConfig {
+            pot,
+            stack,
+            flop: st.clone(),
+            turn: st.clone(),
+            river: st,
+            max_bets,
+            add_allin,
+            force_cbet: false,
+            no_donk: false,
+            max_nodes: usize::MAX,
+        }
     }
 
     fn solver(board: &str, oop: &str, ip: &str, cfg: &TreeConfig) -> Solver {
@@ -1641,6 +1652,55 @@ mod tests {
             s.solve(8, 0.0, 10);
             check_against_enumeration(&s);
         }
+    }
+
+    /// force_cbet / no_donk で選択肢を外した木でも、ベクトル化した期待値が素朴な列挙と一致する
+    #[test]
+    fn forced_flop_values_match_pair_enumeration() {
+        for (force_cbet, no_donk) in [(true, false), (false, true), (true, true)] {
+            let mut cfg = tiny_config();
+            (cfg.force_cbet, cfg.no_donk) = (force_cbet, no_donk);
+            let mut s = solver("Ks7s2h", TINY_OOP, TINY_IP, &cfg);
+            s.solve(8, 0.0, 10);
+            check_against_enumeration(&s);
+        }
+    }
+
+    /// 選択肢を外された側は得をしない: IP に CB を強制すると OOP の期待値は下がらず、
+    /// OOP のドンクを禁止すると OOP の期待値は上がらない
+    #[test]
+    fn forced_flop_options_never_help_the_restricted_player() {
+        let solve = |force_cbet: bool, no_donk: bool| {
+            let mut cfg = tiny_config();
+            (cfg.force_cbet, cfg.no_donk) = (force_cbet, no_donk);
+            let mut s = solver("Ks7s2h", TINY_OOP, TINY_IP, &cfg);
+            let e = s.solve(2000, 0.03, 20);
+            assert!(e <= 0.03, "exploitability {e} (force_cbet {force_cbet}, no_donk {no_donk})");
+            s
+        };
+        let base = solve(false, false);
+        let forced = solve(true, false);
+        let no_donk = solve(false, true);
+        let both = solve(true, true);
+        // 均衡の値の誤差は、エクスプロイタビリティ (両者の平均) の 2 倍まで
+        let tol = 4.0 * 0.03;
+        let oop = |s: &Solver| s.ev()[0];
+        assert!(oop(&forced) >= oop(&base) - tol, "{} vs {}", oop(&forced), oop(&base));
+        assert!(oop(&no_donk) <= oop(&base) + tol, "{} vs {}", oop(&no_donk), oop(&base));
+        assert!(oop(&both) >= oop(&no_donk) - tol && oop(&both) <= oop(&forced) + tol);
+
+        // チェックされた IP の選択肢はベットだけで、全ハンドが 100% ベットする
+        assert_eq!(both.children(&[]).unwrap(), ["check"]);
+        let ip = both.node_view(&path(&["check"])).unwrap();
+        assert_eq!((ip.player, &ip.actions), (1, &vec!["bet 30".to_string()]));
+        assert!(ip.strategy.iter().all(|s| s.len() == 1 && (s[0] - 1.0).abs() < 1e-6));
+        assert!(close(ip.reach_prob, 1.0, 1e-6));
+        // OOP はそのベットに応じる
+        let facing = both.node_view(&path(&["check", "bet 30"])).unwrap();
+        assert_eq!((facing.player, &facing.actions), (0, &vec!["fold".to_string(), "call".to_string()]));
+        // ドンクを受けたとき (force_cbet だけの木) は、IP は今までどおり
+        assert_eq!(forced.children(&[]).unwrap(), ["check", "bet 30"]);
+        assert_eq!(forced.children(&path(&["bet 30"])).unwrap(), ["fold", "call"]);
     }
 
     /// フロップでベットできない設定にすると、フロップの値は「49 通りのターンを別々に解いた値」の平均になるはず

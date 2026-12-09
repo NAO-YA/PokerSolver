@@ -47,6 +47,9 @@ impl Solver {
     /// max_memory_gb を指定すると、必要なメモリがそれを超えるときにエラーにする。
     /// compress = True で学習データを 16 bit に圧縮する (メモリ半分。精度は少し落ちる)。
     /// isomorphism = False にすると、スートが違うだけのカードをまとめない (検証用)。
+    /// force_cbet = True で、フロップでチェックされた IP は必ずベットする (チェックを選択肢から外す)。
+    /// no_donk = True で、OOP はフロップで自分からベットしない (チェックレイズはできる)。
+    /// どちらもフロップから解くときだけ使える。
     #[new]
     #[pyo3(signature = (board, oop_range, ip_range, pot=100.0, stack=100.0, bet_sizes=vec![0.5, 1.0],
                         raise_sizes=vec![1.0], max_bets=3, add_allin=true,
@@ -55,7 +58,8 @@ impl Solver {
                         ip_turn_bet_sizes=None, ip_turn_raise_sizes=None, max_memory_gb=None,
                         compress=false, isomorphism=true,
                         flop_bet_sizes=None, flop_raise_sizes=None,
-                        ip_flop_bet_sizes=None, ip_flop_raise_sizes=None))]
+                        ip_flop_bet_sizes=None, ip_flop_raise_sizes=None,
+                        force_cbet=false, no_donk=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         board: &str,
@@ -80,6 +84,8 @@ impl Solver {
         flop_raise_sizes: Option<Vec<f64>>,
         ip_flop_bet_sizes: Option<Vec<f64>>,
         ip_flop_raise_sizes: Option<Vec<f64>>,
+        force_cbet: bool,
+        no_donk: bool,
     ) -> PyResult<Self> {
         let board = parse_cards(board).map_err(value_error)?;
         let oop = Range::parse(oop_range).map_err(value_error)?;
@@ -107,6 +113,8 @@ impl Solver {
             },
             max_bets,
             add_allin,
+            force_cbet,
+            no_donk,
             max_nodes: max_bytes.map_or(usize::MAX, |b| (b / NODE_BYTES as f64) as usize),
         };
         let game = Game::new(&board, [&oop, &ip], &cfg, isomorphism).map_err(value_error)?;

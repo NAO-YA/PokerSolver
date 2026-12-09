@@ -15,6 +15,10 @@
 ベットサイズはストリートごとに変えられる (省略すると、フロップはターンと、ターンはリバーと同じ):
   --flop-bet-sizes 33 --turn-bet-sizes 66 --bet-sizes 50,100
 
+フロップの簡易化戦略 (フロップから解くときだけ。選択肢を外すので木も小さくなる):
+  --force-cbet                     # チェックされた IP は必ずベットする (レンジ全体で CB)
+  --no-donk                        # OOP はフロップで自分からベットしない (チェックレイズはできる)
+
 結果の見方 (--path で見る場所を指定。行動とカードをカンマで区切る):
   --path "check,bet 50"            # check -> bet 50 を受けた OOP の戦略
   --path "check,check"             # (フロップ/ターンから解いたとき) 次のカードごとのまとめ
@@ -213,6 +217,10 @@ def main():
     parser.add_argument("--flop-raise-sizes", default=None, help="フロップのレイズサイズ (省略時はターンと同じ)")
     parser.add_argument("--ip-flop-bet-sizes", default=None, help="IP だけ別のサイズにする場合 (フロップのベット)")
     parser.add_argument("--ip-flop-raise-sizes", default=None, help="IP だけ別のサイズにする場合 (フロップのレイズ)")
+    parser.add_argument("--force-cbet", action="store_true",
+                        help="フロップでチェックされた IP は必ずベットする (チェックを選択肢から外す。フロップから解くときだけ)")
+    parser.add_argument("--no-donk", action="store_true",
+                        help="OOP はフロップで自分からベットしない (チェックレイズはできる。フロップから解くときだけ)")
     parser.add_argument("--max-bets", type=int, default=3, help="1 ストリートあたりのベット + レイズの回数の上限")
     parser.add_argument("--no-allin", action="store_true", help="オールインを選択肢に自動で加えない")
     parser.add_argument("--iters", type=int, default=5000, help="反復回数の上限")
@@ -251,8 +259,14 @@ def main():
             max_memory_gb=args.max_memory_gb,
             compress=args.compress,
             isomorphism=not args.no_isomorphism,
+            force_cbet=args.force_cbet,
+            no_donk=args.no_donk,
         )
         path = [p.strip() for p in args.path.split(",") if p.strip()]
+        if not path:
+            # --force-cbet / --no-donk などで選択肢が 1 つしかない手番は飛ばして、最初に選べる場所を見せる
+            while solver.node_kind(path) == "action" and len(solver.children(path)) == 1:
+                path.append(solver.children(path)[0])
         kind = solver.node_kind(path)  # 経路の間違いは解く前に知らせる
         if kind == "terminal":
             raise ValueError("--path の先でゲームが終わっています (手番か、カードが配られる場所を指定してください)")
@@ -269,6 +283,10 @@ def main():
         + (" (16 bit 圧縮)" if solver.compressed else "")
     )
     print_runouts_summary(solver.runouts, not args.no_isomorphism)
+    forced = [text for on, text in [(args.force_cbet, "チェックされた IP は必ずベット (--force-cbet)"),
+                                    (args.no_donk, "OOP はドンクベットしない (--no-donk)")] if on]
+    if forced:
+        print("フロップの制約: " + " / ".join(forced))
 
     # 少しずつ解いて、時間がかかるときは途中経過を表示する
     start = last_report = time.perf_counter()

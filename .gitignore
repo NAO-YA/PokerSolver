@@ -1,0 +1,4 @@
+akq_rs/target/
+.venv/
+__pycache__/
+*.so

@@ -17,9 +17,14 @@ AKQ ゲームの CFR (Counterfactual Regret Minimization) 実装
 
 使い方:
   python3 akq_cfr.py --iters 100000 --pot 2
+  python3 akq_cfr.py --iters 10000000 --backend rust   # Rust 版 (akq_rs) で高速実行
+
+Rust 版のビルド方法は README.md を参照。--backend auto (既定) では
+akq_rs が import できればそれを使い、なければ純 Python 版で動く。
 """
 import argparse
 import random
+import time
 from typing import Dict, List
 
 CARDS = ["A", "K", "Q"]
@@ -113,6 +118,9 @@ class AKQGame:
             node.regret_sum[i] += opp_reach * regret
         return node_util
 
+    def average_strategy(self, key: str) -> List[float]:
+        return self.nodes[key].average_strategy()
+
     def train(self, iterations: int, seed: int = 0) -> float:
         rng = random.Random(seed)
         total_util = 0.0
@@ -128,8 +136,8 @@ class AKQGame:
         total = 0.0
         deals = [(a, b) for a in CARDS for b in CARDS if a != b]
         for c1, c2 in deals:
-            s1 = self.nodes[f"{c1}:"].average_strategy()
-            s2 = self.nodes[f"{c2}:bet"].average_strategy()
+            s1 = self.average_strategy(f"{c1}:")
+            s2 = self.average_strategy(f"{c2}:bet")
             ev = s1[0] * self.terminal_payoff([c1, c2], "check")
             ev += s1[1] * (
                 s2[0] * self.terminal_payoff([c1, c2], "bet,fold")
@@ -147,35 +155,55 @@ class AKQGame:
         }
 
 
+def make_game(backend: str, pot: float, bet: float):
+    """backend: "python" / "rust" / "auto" に応じてゲームを作り、(game, 使用バックエンド名) を返す"""
+    if backend in ("rust", "auto"):
+        try:
+            import akq_rs
+        except ImportError:
+            if backend == "rust":
+                raise SystemExit("akq_rs が見つかりません。README.md の手順でビルドしてください。")
+        else:
+            return akq_rs.AKQGame(pot=pot, bet=bet), "rust"
+    return AKQGame(pot=pot, bet=bet), "python"
+
+
 def main():
     parser = argparse.ArgumentParser(description="AKQ ゲームの CFR")
     parser.add_argument("--iters", type=int, default=100000, help="反復回数")
     parser.add_argument("--pot", type=float, default=2.0, help="初期ポット (アンティ合計)")
     parser.add_argument("--bet", type=float, default=1.0, help="ベット額")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--backend", choices=["auto", "python", "rust"], default="auto",
+        help="計算に使う実装 (auto: Rust 版があれば Rust)",
+    )
     args = parser.parse_args()
 
-    game = AKQGame(pot=args.pot, bet=args.bet)
+    game, backend = make_game(args.backend, args.pot, args.bet)
+    start = time.perf_counter()
     avg_util = game.train(args.iters, seed=args.seed)
+    elapsed = time.perf_counter() - start
 
     print(f"反復回数: {args.iters}  ポット: {args.pot}  ベット: {args.bet}")
+    print(f"バックエンド: {backend}  学習時間: {elapsed:.3f} 秒")
     print(f"学習中の平均利得 (P1): {avg_util:+.4f}")
     print(f"平均戦略での期待利得 (P1): {game.expected_value():+.4f}\n")
 
     print("--- P1 の戦略 (先手) ---")
     for card in CARDS:
-        s = game.nodes[f"{card}:"].average_strategy()
+        s = game.average_strategy(f"{card}:")
         print(f"  {card}: check={s[0]:.3f}  bet={s[1]:.3f}")
 
     print("--- P2 の戦略 (ベットに対して) ---")
     for card in CARDS:
-        s = game.nodes[f"{card}:bet"].average_strategy()
+        s = game.average_strategy(f"{card}:bet")
         print(f"  {card}: fold={s[0]:.3f}  call={s[1]:.3f}")
 
     print("\n--- 理論解との比較 ---")
     th = game.theoretical()
-    q_bet = game.nodes["Q:"].average_strategy()[1]
-    k_call = game.nodes["K:bet"].average_strategy()[1]
+    q_bet = game.average_strategy("Q:")[1]
+    k_call = game.average_strategy("K:bet")[1]
     print(f"  P1 Q bet : CFR={q_bet:.3f}  理論={th['P1 Q bet (bluff)']:.3f}")
     print(f"  P2 K call: CFR={k_call:.3f}  理論={th['P2 K call']:.3f}")
     print(f"  ゲーム値 : CFR={game.expected_value():+.4f}  理論={th['game value']:+.4f}")

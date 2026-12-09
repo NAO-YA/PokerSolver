@@ -1,0 +1,23 @@
+[package]
+name = "holdem_rs"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "holdem_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module"], optional = true }
+
+[features]
+# Python 拡張としてビルドするときだけ有効にする (cargo test は Python なしで動く)
+python = ["dep:pyo3"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.test]
+opt-level = 2

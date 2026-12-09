@@ -49,12 +49,24 @@ pub enum Node {
     /// 手番。end は部分木の終わり (最後のノード番号 + 1)
     Action { player: usize, actions: Vec<Action>, children: Vec<usize>, end: usize },
     /// 次のカードが配られる。children[i] は cards[i] が出たときの続き。
+    /// スートを入れ替えると cards のどれかと同じ状況になるカードは iso に入れ、部分木を作らない。
     /// prob は 1 枚あたりの確率 (両者の手札 4 枚を除いた残りから一様)
-    Chance { cards: Vec<Card>, children: Vec<usize>, end: usize, prob: f64 },
+    Chance { cards: Vec<Card>, children: Vec<usize>, iso: Vec<IsoCard>, end: usize, prob: f64 },
     /// folder が降りた。相手の利得は +payoff
     Fold { folder: usize, payoff: f64 },
     /// ショーダウン。勝者の利得は +payoff、引き分けは 0。board_id は Tree::boards の番号
     Showdown { payoff: f64, board_id: usize },
+}
+
+/// 代表カードとスートを入れ替えただけの関係にあるカード (スート同型)。
+/// このカードが出たときの結果は、代表カードの結果のハンドを入れ替えたものになる。
+#[derive(Clone, Debug)]
+pub struct IsoCard {
+    pub card: Card,
+    /// 代表カードの、Chance::cards 内での位置
+    pub rep: usize,
+    /// 入れ替える 2 つのスート (代表のスート, このカードのスート)
+    pub suits: (u8, u8),
 }
 
 /// 1 つのストリートのベットサイズ
@@ -104,6 +116,8 @@ struct Builder<'a> {
     board: Vec<Card>,
     boards: Vec<Vec<Card>>,
     board_ids: HashMap<u64, usize>,
+    /// range_sym[a][b]: スート a と b を入れ替えても両者のレンジが変わらない
+    range_sym: [[bool; 4]; 4],
 }
 
 impl Builder<'_> {
@@ -128,6 +142,25 @@ impl Builder<'_> {
         self.boards.push(self.board.clone());
         self.board_ids.insert(mask, self.boards.len() - 1);
         self.boards.len() - 1
+    }
+
+    /// 各スートの代表スート。今のボードで「ボード上のランクが同じ」かつ「入れ替えてもレンジが同じ」
+    /// スート同士は区別する必要がないので、番号の小さい方を代表にする。
+    fn suit_reps(&self) -> [u8; 4] {
+        let mut ranks = [0u16; 4];
+        for &c in &self.board {
+            ranks[(c & 3) as usize] |= 1 << (c >> 2);
+        }
+        let mut rep = [0u8, 1, 2, 3];
+        for s in 1..4 {
+            for t in 0..s {
+                if rep[t] as usize == t && ranks[s] == ranks[t] && self.range_sym[s][t] {
+                    rep[s] = t as u8;
+                    break;
+                }
+            }
+        }
+        rep
     }
 
     /// 候補額を「スタックで頭打ち・昇順・重複なし」に整える
@@ -157,7 +190,20 @@ impl Builder<'_> {
             return self.push(Node::Showdown { payoff: self.cfg.pot / 2.0 + invested, board_id });
         }
         let idx = self.push(Node::Fold { folder: 0, payoff: 0.0 }); // 仮置き
-        let cards: Vec<Card> = (0..52).filter(|c| !self.board.contains(c)).collect();
+        let suit_rep = self.suit_reps();
+        let mut cards: Vec<Card> = Vec::new();
+        let mut iso: Vec<IsoCard> = Vec::new();
+        for card in (0..52u8).filter(|c| !self.board.contains(c)) {
+            let suit = card & 3;
+            let rep_suit = suit_rep[suit as usize];
+            if rep_suit == suit {
+                cards.push(card);
+            } else {
+                // 代表カードは同じランクでスートが小さいので、すでに cards に入っている
+                let rep = cards.iter().position(|&c| c == card - suit + rep_suit).unwrap();
+                iso.push(IsoCard { card, rep, suits: (rep_suit, suit) });
+            }
+        }
         let prob = 1.0 / (52 - self.board.len() - 4) as f64;
         let all_in = self.cfg.stack - invested <= EPS;
         let mut children = Vec::with_capacity(cards.len());
@@ -167,7 +213,7 @@ impl Builder<'_> {
             children.push(if all_in { self.end_street(invested) } else { self.build_street(invested) });
             self.board.pop();
         }
-        self.nodes[idx] = Node::Chance { cards, children, end: self.nodes.len(), prob };
+        self.nodes[idx] = Node::Chance { cards, children, iso, end: self.nodes.len(), prob };
         idx
     }
 
@@ -221,8 +267,8 @@ impl Builder<'_> {
     }
 }
 
-/// ツリーを作る。board が 4 枚ならターンから、5 枚ならリバーから。
-pub fn build_tree(cfg: &TreeConfig, board: &[Card]) -> Result<Tree, String> {
+/// ボードと設定の誤りを調べる
+pub fn validate(cfg: &TreeConfig, board: &[Card]) -> Result<(), String> {
     if board.len() != 4 && board.len() != 5 {
         return Err(format!(
             "ボードは 4 枚 (ターン) か 5 枚 (リバー) で指定してください ({} 枚でした)",
@@ -245,7 +291,24 @@ pub fn build_tree(cfg: &TreeConfig, board: &[Card]) -> Result<Tree, String> {
             return Err("ベット/レイズサイズは正の値にしてください".to_string());
         }
     }
-    let mut b = Builder { cfg, nodes: Vec::new(), board: board.to_vec(), boards: Vec::new(), board_ids: HashMap::new() };
+    Ok(())
+}
+
+/// スートの対称性を使わない (すべてのカードの部分木を作る) ときの range_sym
+pub const NO_SYMMETRY: [[bool; 4]; 4] = [[false; 4]; 4];
+
+/// ツリーを作る。board が 4 枚ならターンから、5 枚ならリバーから。
+/// range_sym[a][b] が true のスートの組は、ボード上でも区別がつかなければ 1 つにまとめる。
+pub fn build_tree(cfg: &TreeConfig, board: &[Card], range_sym: [[bool; 4]; 4]) -> Result<Tree, String> {
+    validate(cfg, board)?;
+    let mut b = Builder {
+        cfg,
+        nodes: Vec::new(),
+        board: board.to_vec(),
+        boards: Vec::new(),
+        board_ids: HashMap::new(),
+        range_sym,
+    };
     b.build_street(0.0);
     Ok(Tree { nodes: b.nodes, boards: b.boards })
 }
@@ -264,7 +327,7 @@ mod tests {
     }
 
     fn river(c: &TreeConfig) -> Vec<Node> {
-        build_tree(c, &parse_cards("Ks7h2d4c9s").unwrap()).unwrap().nodes
+        build_tree(c, &parse_cards("Ks7h2d4c9s").unwrap(), NO_SYMMETRY).unwrap().nodes
     }
 
     fn labels(tree: &[Node], idx: usize) -> Vec<String> {
@@ -351,18 +414,18 @@ mod tests {
         let board = parse_cards("Ks7h2d4c9s").unwrap();
         let mut c = cfg(&[0.5], &[1.0], 3, true);
         c.pot = 0.0;
-        assert!(build_tree(&c, &board).is_err());
-        assert!(build_tree(&cfg(&[-0.5], &[1.0], 3, true), &board).is_err());
+        assert!(build_tree(&c, &board, NO_SYMMETRY).is_err());
+        assert!(build_tree(&cfg(&[-0.5], &[1.0], 3, true), &board, NO_SYMMETRY).is_err());
         let c = cfg(&[0.5], &[1.0], 3, true);
-        assert!(build_tree(&c, &board[..3]).is_err()); // フロップは未対応
-        assert!(build_tree(&c, &[47, 47, 2, 9]).is_err()); // カードの重複
+        assert!(build_tree(&c, &board[..3], NO_SYMMETRY).is_err()); // フロップは未対応
+        assert!(build_tree(&c, &[47, 47, 2, 9], NO_SYMMETRY).is_err()); // カードの重複
     }
 
     #[test]
     fn turn_tree() {
         let mut c = cfg(&[0.5], &[1.0], 3, true);
         c.turn = street(&[0.5], &[]);
-        let t = build_tree(&c, &parse_cards("Ks7h2d4c").unwrap()).unwrap();
+        let t = build_tree(&c, &parse_cards("Ks7h2d4c").unwrap(), NO_SYMMETRY).unwrap();
         let tree = &t.nodes;
         assert_eq!(t.boards.len(), 48);
         assert_eq!(labels(tree, 0), ["check", "bet 50", "allin 200"]);
@@ -370,8 +433,9 @@ mod tests {
         // check-check -> 48 枚のリバー。ポット 100・スタック 200 のリバーが始まる
         let chance = follow(tree, &["check", "check"]);
         match &tree[chance] {
-            Node::Chance { cards, children, end, prob } => {
+            Node::Chance { cards, children, iso, end, prob } => {
                 assert_eq!(cards.len(), 48);
+                assert!(iso.is_empty());
                 assert!(!cards.contains(&parse_cards("Ks").unwrap()[0]));
                 assert_eq!(*prob, 1.0 / 44.0);
                 assert!(*end > *children.last().unwrap());
@@ -421,5 +485,53 @@ mod tests {
         // ターンで降りる
         let f = follow(tree, &["allin 200", "fold"]);
         assert!(matches!(tree[f], Node::Fold { folder: 1, payoff } if payoff == 50.0));
+    }
+
+    /// チャンスノードごとの (代表カードの枚数, まとめられたカードの枚数)
+    fn chance_sizes(board: &str, range_sym: [[bool; 4]; 4]) -> (usize, usize, Tree) {
+        let c = cfg(&[0.5], &[], 1, false);
+        let t = build_tree(&c, &parse_cards(board).unwrap(), range_sym).unwrap();
+        let chance = follow(&t.nodes, &["check", "check"]);
+        match &t.nodes[chance] {
+            Node::Chance { cards, iso, children, .. } => {
+                assert_eq!(cards.len(), children.len());
+                (cards.len(), iso.len(), t)
+            }
+            other => panic!("chance expected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suit_isomorphism() {
+        const ALL: [[bool; 4]; 4] = [[true; 4]; 4];
+        // スート: c = 0, d = 1, h = 2, s = 3
+
+        // 4 スートすべてに違うカードがある: まとめられない
+        assert_eq!(chance_sizes("Ks7h2d4c", ALL).0, 48);
+        // スペード 2 枚 + ハート 2 枚: クラブとダイヤは区別がつかない (13 枚をまとめる)
+        let (reps, iso, t) = chance_sizes("Ks7s2h4h", ALL);
+        assert_eq!((reps, iso), (35, 13));
+        assert_eq!(t.boards.len(), 35);
+        // モノトーン: 残り 3 スートを 1 つにまとめる
+        let (reps, iso, _) = chance_sizes("Ks7s2s4s", ALL);
+        assert_eq!((reps, iso), (9 + 13, 26));
+        // ペアボード: K を持つスペードとハートは同じ。クラブとダイヤは 7 と 2 が違うので別
+        assert_eq!(chance_sizes("KsKh7d2c", ALL).0, 48 - 12);
+        // レンジが対称でなければまとめない
+        assert_eq!(chance_sizes("Ks7s2h4h", NO_SYMMETRY).0, 48);
+        let mut only_hs = NO_SYMMETRY;
+        only_hs[2][3] = true;
+        only_hs[3][2] = true;
+        assert_eq!(chance_sizes("Ks7s2h4h", only_hs).0, 48); // h と s はボードで区別がつく
+
+        // まとめられたカードは、同じランクの代表カードを指す
+        let chance = follow(&t.nodes, &["check", "check"]);
+        if let Node::Chance { cards, iso, .. } = &t.nodes[chance] {
+            for i in iso {
+                assert_eq!(i.card & 3, 1, "ダイヤがクラブにまとめられる");
+                assert_eq!(i.suits, (0, 1));
+                assert_eq!(cards[i.rep], i.card - 1);
+            }
+        }
     }
 }

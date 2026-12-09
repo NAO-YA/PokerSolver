@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use crate::cards::{card_to_string, hand_to_string, Card};
 use crate::eval::evaluate;
 use crate::range::Range;
-use crate::tree::{build_tree, Node, TreeConfig};
+use crate::tree::{build_tree, validate, IsoCard, Node, TreeConfig, NO_SYMMETRY};
 
 const NO_HAND: u32 = u32::MAX;
 
@@ -44,6 +44,9 @@ pub struct Game {
     sorted: Vec<[Vec<SortedHand>; 2]>,
     /// 相手レンジ内で同じ 2 枚を持つハンドの番号 (なければ NO_HAND)
     same: [Vec<u32>; 2],
+    /// [スート a * 4 + スート b][プレイヤー][ハンド] a と b を入れ替えたハンドの番号。
+    /// 入れ替えても両者のレンジが変わらないスートの組だけ埋まっている (それ以外は空)
+    swap_hands: Vec<[Vec<u32>; 2]>,
     /// 両者のハンドが重ならない組の重みの合計 (期待値の正規化に使う)
     pub norm: f64,
 }
@@ -52,17 +55,33 @@ fn contains(hand: (Card, Card), card: Card) -> bool {
     hand.0 == card || hand.1 == card
 }
 
+/// スート a と b を入れ替えたカード
+fn swap_suit(card: Card, a: u8, b: u8) -> Card {
+    let suit = card & 3;
+    if suit == a {
+        card - a + b
+    } else if suit == b {
+        card - b + a
+    } else {
+        card
+    }
+}
+
 impl Game {
-    pub fn new(board: &[Card], ranges: [&Range; 2], cfg: &TreeConfig) -> Result<Game, String> {
-        let tree = build_tree(cfg, board)?;
+    /// use_isomorphism = true なら、スートを入れ替えても同じ状況になるカードの部分木を 1 つにまとめる
+    pub fn new(board: &[Card], ranges: [&Range; 2], cfg: &TreeConfig, use_isomorphism: bool) -> Result<Game, String> {
+        validate(cfg, board)?;
 
         let mut hands: [Vec<(Card, Card)>; 2] = [Vec::new(), Vec::new()];
         let mut weights: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        // [プレイヤー][c1 * 52 + c2] -> ハンドの番号
+        let mut index: [Vec<u32>; 2] = [vec![NO_HAND; 52 * 52], vec![NO_HAND; 52 * 52]];
         for p in 0..2 {
             for (c1, c2, w) in ranges[p].combos() {
                 if board.contains(&c1) || board.contains(&c2) {
                     continue;
                 }
+                index[p][c1 as usize * 52 + c2 as usize] = hands[p].len() as u32;
                 hands[p].push((c1, c2));
                 weights[p].push(w);
             }
@@ -71,6 +90,36 @@ impl Game {
                 return Err(format!("{name} のレンジにボードと重ならないハンドがありません"));
             }
         }
+
+        // スート a, b を入れ替えても両者のレンジ (ハンドと重み) が変わらないかを調べる
+        let mut range_sym = NO_SYMMETRY;
+        let mut swap_hands: Vec<[Vec<u32>; 2]> = vec![[Vec::new(), Vec::new()]; 16];
+        for a in 0..4u8 {
+            for b in a + 1..4 {
+                if !use_isomorphism {
+                    continue;
+                }
+                let swapped = [0, 1].map(|p| {
+                    hands[p]
+                        .iter()
+                        .zip(&weights[p])
+                        .map(|(&(c1, c2), &w)| {
+                            let (d1, d2) = (swap_suit(c1, a, b), swap_suit(c2, a, b));
+                            let i = index[p][d1.min(d2) as usize * 52 + d1.max(d2) as usize];
+                            (i != NO_HAND && weights[p][i as usize] == w).then_some(i)
+                        })
+                        .collect::<Option<Vec<u32>>>()
+                });
+                if let [Some(oop), Some(ip)] = swapped {
+                    range_sym[a as usize][b as usize] = true;
+                    range_sym[b as usize][a as usize] = true;
+                    swap_hands[(a * 4 + b) as usize] = [oop.clone(), ip.clone()];
+                    swap_hands[(b * 4 + a) as usize] = [oop, ip];
+                }
+            }
+        }
+
+        let tree = build_tree(cfg, board, range_sym)?;
 
         let sorted = tree
             .boards
@@ -95,17 +144,21 @@ impl Game {
             })
             .collect();
 
-        let mut same: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
-        for p in 0..2 {
-            let mut lookup = vec![NO_HAND; 52 * 52];
-            for (i, &(c1, c2)) in hands[1 - p].iter().enumerate() {
-                lookup[c1 as usize * 52 + c2 as usize] = i as u32;
-            }
-            same[p] = hands[p].iter().map(|&(c1, c2)| lookup[c1 as usize * 52 + c2 as usize]).collect();
-        }
+        let same = [0, 1].map(|p| {
+            hands[p].iter().map(|&(c1, c2)| index[1 - p][c1 as usize * 52 + c2 as usize]).collect::<Vec<u32>>()
+        });
 
-        let mut game =
-            Game { board: board.to_vec(), pot: cfg.pot, tree: tree.nodes, hands, weights, sorted, same, norm: 0.0 };
+        let mut game = Game {
+            board: board.to_vec(),
+            pot: cfg.pot,
+            tree: tree.nodes,
+            hands,
+            weights,
+            sorted,
+            same,
+            swap_hands,
+            norm: 0.0,
+        };
         game.norm = game.pair_mass(&game.weights);
         if !(game.norm > 0.0) {
             return Err("両者のレンジで同時に持てるハンドの組がありません".to_string());
@@ -117,8 +170,8 @@ impl Game {
         self.hands[player].iter().map(|&(c1, c2)| hand_to_string(c1, c2)).collect()
     }
 
-    /// 学習用データ (累積リグレットと累積戦略) に必要なバイト数
-    pub fn memory_bytes(&self) -> u64 {
+    /// 学習用データ (累積リグレットと累積戦略) に必要なバイト数。compress = true なら 16 bit で数える
+    pub fn memory_bytes(&self, compress: bool) -> u64 {
         let floats: u64 = self
             .tree
             .iter()
@@ -127,7 +180,15 @@ impl Game {
                 _ => 0,
             })
             .sum();
-        floats * 2 * std::mem::size_of::<f32>() as u64
+        floats * 2 * if compress { 2 } else { 4 }
+    }
+
+    /// 最初のチャンスノードの (部分木を作ったカードの枚数, スート同型でまとめたカードの枚数)
+    pub fn chance_summary(&self) -> Option<(usize, usize)> {
+        self.tree.iter().find_map(|n| match n {
+            Node::Chance { cards, iso, .. } => Some((cards.len(), iso.len())),
+            _ => None,
+        })
     }
 
     pub fn num_action_nodes(&self) -> usize {
@@ -139,10 +200,13 @@ impl Game {
         let mut total = 0.0;
         let mut card = [0.0; 52];
         for (&(c1, c2), &r) in self.hands[opp].iter().zip(reach) {
-            let r = r as f64;
-            total += r;
-            card[c1 as usize] += r;
-            card[c2 as usize] += r;
+            // 木の深いところでは、その経路を通らないハンド (到達確率 0) が多い
+            if r != 0.0 {
+                let r = r as f64;
+                total += r;
+                card[c1 as usize] += r;
+                card[c2 as usize] += r;
+            }
         }
         (total, card)
     }
@@ -171,14 +235,31 @@ impl Game {
         self.hands[player].iter().zip(reach).map(|(&h, &r)| if contains(h, card) { 0.0 } else { r }).collect()
     }
 
-    /// チャンスノード: カードごとの結果を合計する。自分がそのカードを持っている場合は起こりえないので除く
-    fn combine_chance(&self, traverser: usize, cards: &[Card], results: &[Vec<f32>], prob: f64) -> Vec<f32> {
+    /// チャンスノード: カードごとの結果を合計する。自分がそのカードを持っている場合は起こりえないので除く。
+    /// スート同型でまとめたカード (iso) は、代表カードの結果のハンドを入れ替えて使う。
+    fn combine_chance(
+        &self,
+        traverser: usize,
+        cards: &[Card],
+        iso: &[IsoCard],
+        results: &[Vec<f32>],
+        prob: f64,
+    ) -> Vec<f32> {
         let hands = &self.hands[traverser];
         let mut out = vec![0f32; hands.len()];
         for (cfv, &card) in results.iter().zip(cards) {
             for ((o, &v), &h) in out.iter_mut().zip(cfv).zip(hands) {
                 if !contains(h, card) {
                     *o += v;
+                }
+            }
+        }
+        for i in iso {
+            let cfv = &results[i.rep];
+            let swap = &self.swap_hands[(i.suits.0 * 4 + i.suits.1) as usize][traverser];
+            for ((o, &s), &h) in out.iter_mut().zip(swap).zip(hands) {
+                if !contains(h, i.card) {
+                    *o += cfv[s as usize];
                 }
             }
         }
@@ -206,10 +287,13 @@ impl Game {
         let mut j = 0;
         for h in me {
             while j < opp.len() && opp[j].strength < h.strength {
-                let r = reach_opp[opp[j].index as usize] as f64;
-                sum += r;
-                card[opp[j].c1 as usize] += r;
-                card[opp[j].c2 as usize] += r;
+                let r = reach_opp[opp[j].index as usize];
+                if r != 0.0 {
+                    let r = r as f64;
+                    sum += r;
+                    card[opp[j].c1 as usize] += r;
+                    card[opp[j].c2 as usize] += r;
+                }
                 j += 1;
             }
             out[h.index as usize] = sum - card[h.c1 as usize] - card[h.c2 as usize];
@@ -222,10 +306,13 @@ impl Game {
         for h in me.iter().rev() {
             while j > 0 && opp[j - 1].strength > h.strength {
                 j -= 1;
-                let r = reach_opp[opp[j].index as usize] as f64;
-                sum += r;
-                card[opp[j].c1 as usize] += r;
-                card[opp[j].c2 as usize] += r;
+                let r = reach_opp[opp[j].index as usize];
+                if r != 0.0 {
+                    let r = r as f64;
+                    sum += r;
+                    card[opp[j].c1 as usize] += r;
+                    card[opp[j].c2 as usize] += r;
+                }
             }
             out[h.index as usize] -= sum - card[h.c1 as usize] - card[h.c2 as usize];
         }
@@ -245,37 +332,197 @@ impl Game {
 
 /// 行動ごとの値 [行動 * n + ハンド] を、ハンドごとに合計 1 の確率に直す。
 /// 負の値は 0 とみなし、全部 0 のハンドは一様にする (リグレットマッチング / 平均戦略の正規化)。
-fn normalize(values: &[f32], num_actions: usize, n: usize) -> Vec<f32> {
+/// 比だけが意味を持つので、圧縮した整数のままでも計算できる。
+fn normalize<T: Copy + Into<f32>>(values: &[T], num_actions: usize, n: usize) -> Vec<f32> {
     let mut out = vec![0f32; values.len()];
     let mut sum = vec![0f32; n];
-    for a in 0..num_actions {
-        for h in 0..n {
-            let v = values[a * n + h].max(0.0);
-            out[a * n + h] = v;
-            sum[h] += v;
+    for (row, src) in out.chunks_exact_mut(n).zip(values.chunks_exact(n)) {
+        for ((o, &v), s) in row.iter_mut().zip(src).zip(sum.iter_mut()) {
+            let v: f32 = v.into();
+            let v = v.max(0.0);
+            *o = v;
+            *s += v;
         }
     }
     let uniform = 1.0 / num_actions as f32;
-    for a in 0..num_actions {
-        for h in 0..n {
-            out[a * n + h] = if sum[h] > 0.0 { out[a * n + h] / sum[h] } else { uniform };
+    for row in out.chunks_exact_mut(n) {
+        for (o, &s) in row.iter_mut().zip(&sum) {
+            *o = if s > 0.0 { *o / s } else { uniform };
         }
     }
     out
 }
 
-/// Discounted CFR の割引率 (その反復で、過去の累積値に掛ける係数)
+/// Discounted CFR の設定。
+///   正のリグレットは t^α / (t^α + 1) 倍、負のリグレットは 1/2 倍 (論文の β = 0)、
+///   累積戦略は (s / (s + 1))^γ 倍してから、その反復の値を足す。
+/// reset_strategy = true のとき、反復回数が 4 のべき乗になるたびに累積戦略を捨てて作り直す
+/// (序盤の質の悪い戦略を平均から完全に外す。s はリセットからの反復数)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DcfrParams {
+    pub alpha: f64,
+    pub gamma: f64,
+    pub reset_strategy: bool,
+}
+
+impl DcfrParams {
+    /// 論文 (Brown & Sandholm 2019) の推奨値
+    pub const PAPER: DcfrParams = DcfrParams { alpha: 1.5, gamma: 2.0, reset_strategy: false };
+    /// postflop-solver (b-inary) と同じ設定
+    pub const RESET: DcfrParams = DcfrParams { alpha: 1.5, gamma: 3.0, reset_strategy: true };
+
+    /// done = これまでに終えた反復の回数
+    fn discount(&self, done: u32) -> Discount {
+        let pa = (done as f64).powf(self.alpha);
+        // done 以下で最大の 4 のべき乗 (0 なら 0)
+        let reset_at = match done {
+            0 => 0,
+            x if self.reset_strategy => 1u32 << ((31 - x.leading_zeros()) & !1),
+            _ => 0,
+        };
+        let since = (done - reset_at) as f64;
+        Discount {
+            positive_regret: (pa / (pa + 1.0)) as f32,
+            negative_regret: 0.5,
+            strategy: (since / (since + 1.0)).powf(self.gamma) as f32,
+            seed: done.wrapping_mul(0x9E37_79B9).wrapping_add(0x7F4A_7C15),
+        }
+    }
+}
+
+/// その反復で、過去の累積値に掛ける係数
 struct Discount {
     positive_regret: f32,
     negative_regret: f32,
     strategy: f32,
+    /// 圧縮時の丸めに使う乱数の種 (反復ごとに変わる)
+    seed: u32,
 }
 
-/// 手番ノード 1 つ分の学習データ [行動 * n + ハンド] (手番ノード以外は空)
+const I16_MAX: f32 = i16::MAX as f32;
+
+/// 手番ノードの学習データ [行動 * n + ハンド]。
+/// 圧縮時は 16 bit 整数で持ち、ノードごとに 1 つの倍率 (値 = 整数 × scale) を掛けて戻す。
+/// メモリは半分になるが、ノード内の最大値の 1/32767 より細かい差は丸められる。
+#[derive(Clone)]
+enum Store {
+    F32(Vec<f32>),
+    I16 { data: Vec<i16>, scale: f32 },
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store::F32(Vec::new())
+    }
+}
+
+impl Store {
+    fn new(len: usize, compress: bool) -> Store {
+        if compress {
+            Store::I16 { data: vec![0; len], scale: 0.0 }
+        } else {
+            Store::F32(vec![0.0; len])
+        }
+    }
+
+    fn normalized(&self, num_actions: usize, n: usize) -> Vec<f32> {
+        match self {
+            Store::F32(v) => normalize(v, num_actions, n),
+            Store::I16 { data, .. } => normalize(data, num_actions, n),
+        }
+    }
+
+    /// 全要素を 新しい値 = f(行動, ハンド, 古い値) で置き換える。rounding は圧縮時の丸め方
+    fn update<F: Fn(usize, usize, f32) -> f32>(&mut self, n: usize, rounding: Rounding, f: F) {
+        match self {
+            Store::F32(v) => {
+                for (a, row) in v.chunks_exact_mut(n).enumerate() {
+                    for (h, x) in row.iter_mut().enumerate() {
+                        *x = f(a, h, *x);
+                    }
+                }
+            }
+            Store::I16 { data, scale } => {
+                let old_scale = *scale;
+                let mut values = Vec::with_capacity(data.len());
+                for (a, row) in data.chunks_exact(n).enumerate() {
+                    values.extend(row.iter().enumerate().map(|(h, &x)| f(a, h, x as f32 * old_scale)));
+                }
+                // 絶対値の最大がちょうど 32767 になるように倍率を決め直す
+                let max = max_abs(&values);
+                let encode = if max > 0.0 { I16_MAX / max } else { 0.0 };
+                match rounding {
+                    Rounding::Nearest => {
+                        for (d, &v) in data.iter_mut().zip(&values) {
+                            // ±0.5 を足して 0 方向へ切り捨てる = 四捨五入 (範囲外は as が丸め込む)
+                            *d = (v * encode + 0.5f32.copysign(v)) as i16;
+                        }
+                    }
+                    Rounding::Stochastic(seed) => {
+                        let seed = mix(seed);
+                        for (i, (d, &v)) in data.iter_mut().zip(&values).enumerate() {
+                            // [0, 1) の乱数。要素ごとには安い計算で済ませ、反復ごとの乱雑さは seed に任せる
+                            let x = (i as u32).wrapping_mul(0x9E37_79B1) ^ seed;
+                            let u = (x >> 8) as f32 * (1.0 / 16_777_216.0);
+                            // floor(y) と端数に分け、端数の確率で 1 つ上に丸める。
+                            // ちょうど整数の値 (特に 0) は必ずそのままになる
+                            let y = v * encode;
+                            let t = y as i32; // 0 方向への切り捨て
+                            let floor = t - (y < t as f32) as i32;
+                            let frac = y - floor as f32;
+                            // 最大の要素は誤差で 32767 をわずかに超えることがあるので、範囲内に収める
+                            *d = (floor + (u < frac) as i32).clamp(-(i16::MAX as i32), i16::MAX as i32) as i16;
+                        }
+                    }
+                }
+                *scale = max / I16_MAX;
+            }
+        }
+    }
+}
+
+/// 圧縮時 (16 bit) の丸め方
+#[derive(Clone, Copy)]
+enum Rounding {
+    /// 最も近い整数に丸める
+    Nearest,
+    /// 確率的丸め: 平均が元の値になるように、上下どちらかの整数へランダムに丸める (中身は乱数の種)。
+    /// 累積戦略は毎反復「少し割り引いて、小さな値を足す」更新なので、四捨五入だと
+    /// 目盛りより小さな変化が毎回切り捨てられて値が動かなくなる。確率的丸めなら平均では正しく積み上がる
+    Stochastic(u32),
+}
+
+/// 32 bit のハッシュ (MurmurHash3 の仕上げ処理)。似た入力でも出力はばらばらになる
+fn mix(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2_AE35);
+    x ^ (x >> 16)
+}
+
+/// 絶対値の最大。8 本の途中結果に分けて、SIMD で計算できるようにしている
+fn max_abs(values: &[f32]) -> f32 {
+    let mut lanes = [0f32; 8];
+    let mut chunks = values.chunks_exact(8);
+    for chunk in &mut chunks {
+        for (m, v) in lanes.iter_mut().zip(chunk) {
+            let v = v.abs();
+            *m = if v > *m { v } else { *m };
+        }
+    }
+    let mut max = 0f32;
+    for &v in lanes.iter().chain(chunks.remainder()) {
+        max = max.max(v.abs());
+    }
+    max
+}
+
+/// 手番ノード 1 つ分の学習データ (手番ノード以外は空)
 #[derive(Clone, Default)]
 struct NodeData {
-    regrets: Vec<f32>,
-    strategy_sum: Vec<f32>,
+    regrets: Store,
+    strategy_sum: Store,
 }
 
 /// 部分木のノード数がこれ以上なら、子を並列に処理する
@@ -317,7 +564,7 @@ fn cfr(game: &Game, data: &mut [NodeData], node: usize, traverser: usize, reach_
             let (own, rest) = data.split_at_mut(1);
             let own = &mut own[0];
             let parts = split_children(rest, children, *end);
-            let strategy = normalize(&own.regrets, num_actions, n);
+            let strategy = own.regrets.normalized(num_actions, n);
 
             if player == traverser {
                 let action_cfv =
@@ -328,23 +575,16 @@ fn cfr(game: &Game, data: &mut [NodeData], node: usize, traverser: usize, reach_
                         node_cfv[h] += strategy[a * n + h] * cfv[h];
                     }
                 }
-                for (a, cfv) in action_cfv.iter().enumerate() {
-                    for h in 0..n {
-                        let r = &mut own.regrets[a * n + h];
-                        let discount = if *r > 0.0 { d.positive_regret } else { d.negative_regret };
-                        *r = *r * discount + cfv[h] - node_cfv[h];
-                    }
-                }
+                own.regrets.update(n, Rounding::Nearest, |a, h, r| {
+                    let discount = if r > 0.0 { d.positive_regret } else { d.negative_regret };
+                    r * discount + action_cfv[a][h] - node_cfv[h]
+                });
                 node_cfv
             } else {
                 // 相手の手番: reach_opp はこのノードの手番プレイヤー自身の到達確率なので、
                 // 平均戦略の累積はここで行う
-                let sum = &mut own.strategy_sum;
-                for a in 0..num_actions {
-                    for h in 0..n {
-                        sum[a * n + h] = sum[a * n + h] * d.strategy + reach_opp[h] * strategy[a * n + h];
-                    }
-                }
+                let rounding = Rounding::Stochastic(d.seed ^ (node as u32).wrapping_mul(0x1656_67B1));
+                own.strategy_sum.update(n, rounding, |a, h, sum| sum * d.strategy + reach_opp[h] * strategy[a * n + h]);
                 let results = map_children(parallel, parts, |a, part| {
                     let reach: Vec<f32> = (0..n).map(|h| reach_opp[h] * strategy[a * n + h]).collect();
                     cfr(game, part, children[a], traverser, &reach, d)
@@ -358,14 +598,14 @@ fn cfr(game: &Game, data: &mut [NodeData], node: usize, traverser: usize, reach_
                 out
             }
         }
-        Node::Chance { cards, children, end, prob } => {
+        Node::Chance { cards, children, iso, end, prob } => {
             let parallel = *end - node >= PARALLEL_THRESHOLD;
             let parts = split_children(&mut data[1..], children, *end);
             let results = map_children(parallel, parts, |i, part| {
                 let reach = game.remove_card(1 - traverser, reach_opp, cards[i]);
                 cfr(game, part, children[i], traverser, &reach, d)
             });
-            game.combine_chance(traverser, cards, &results, *prob)
+            game.combine_chance(traverser, cards, iso, &results, *prob)
         }
         terminal => game.eval_terminal(terminal, traverser, reach_opp),
     }
@@ -397,41 +637,41 @@ struct Walk {
     dead: [Vec<bool>; 2],
     /// 配られたカードを除いた、両者のハンドの組の重みの合計
     norm: f64,
+    /// スート同型でまとめたカードを通ったあとは、代表カード側の部分木を「スートを入れ替えて」見ている。
+    /// perm[プレイヤー][呼び出し側のハンド番号] = 部分木側のハンド番号 (reach は部分木側の番号で持つ)
+    perm: [Vec<u32>; 2],
+    /// suit_map[呼び出し側のスート] = 部分木側のスート
+    suit_map: [u8; 4],
 }
 
 pub struct Solver {
     pub game: Game,
     data: Vec<NodeData>,
     pub iterations: u32,
+    pub params: DcfrParams,
 }
 
 impl Solver {
-    pub fn new(game: Game) -> Solver {
+    /// compress = true なら学習データを 16 bit に圧縮して持つ
+    pub fn new(game: Game, compress: bool) -> Solver {
         let data = game
             .tree
             .iter()
             .map(|node| match node {
                 Node::Action { player, actions, .. } => {
                     let size = actions.len() * game.hands[*player].len();
-                    NodeData { regrets: vec![0.0; size], strategy_sum: vec![0.0; size] }
+                    NodeData { regrets: Store::new(size, compress), strategy_sum: Store::new(size, compress) }
                 }
                 _ => NodeData::default(),
             })
             .collect();
-        Solver { game, data, iterations: 0 }
+        Solver { game, data, iterations: 0, params: DcfrParams::PAPER }
     }
 
     /// CFR を 1 反復 (両プレイヤーを交互に更新)
     pub fn iterate(&mut self) {
+        let d = self.params.discount(self.iterations);
         self.iterations += 1;
-        // DCFR (α = 1.5, β = 0, γ = 2): 反復 t の更新前に、過去の累積値を割り引く
-        let prev = (self.iterations - 1) as f64;
-        let pa = prev.powf(1.5);
-        let d = Discount {
-            positive_regret: (pa / (pa + 1.0)) as f32,
-            negative_regret: 0.5,
-            strategy: (prev / (prev + 1.0)).powi(2) as f32,
-        };
         for traverser in 0..2 {
             cfr(&self.game, &mut self.data, 0, traverser, &self.game.weights[1 - traverser], &d);
         }
@@ -441,7 +681,7 @@ impl Solver {
     pub fn average_strategy(&self, node: usize) -> Vec<f32> {
         match &self.game.tree[node] {
             Node::Action { player, actions, .. } => {
-                normalize(&self.data[node].strategy_sum, actions.len(), self.game.hands[*player].len())
+                self.data[node].strategy_sum.normalized(actions.len(), self.game.hands[*player].len())
             }
             _ => Vec::new(),
         }
@@ -497,13 +737,13 @@ impl Solver {
                     out
                 }
             }
-            Node::Chance { cards, children, end, prob } => {
+            Node::Chance { cards, children, iso, end, prob } => {
                 // カードを見てから行動を選べるので、最適反応でもカードごとに独立に計算してよい
                 let results = map(*end, children.len(), &|i| {
                     let reach = game.remove_card(1 - traverser, reach_opp, cards[i]);
                     self.values(children[i], traverser, &reach, best_response)
                 });
-                game.combine_chance(traverser, cards, &results, *prob)
+                game.combine_chance(traverser, cards, iso, &results, *prob)
             }
             terminal => game.eval_terminal(terminal, traverser, reach_opp),
         }
@@ -552,6 +792,8 @@ impl Solver {
             reach: game.weights.clone(),
             dead: [0, 1].map(|p| vec![false; game.hands[p].len()]),
             norm: game.norm,
+            perm: [0, 1].map(|p| (0..game.hands[p].len() as u32).collect()),
+            suit_map: [0, 1, 2, 3],
         };
         let mut alive = game.weights.clone();
         for label in path {
@@ -568,19 +810,49 @@ impl Solver {
                     }
                     w.node = children[a];
                 }
-                Node::Chance { cards, children, .. } => {
-                    let i = cards.iter().position(|&c| key(&card_to_string(c)) == key(label)).ok_or_else(|| {
-                        format!("ここでは次のカードを指定してください (例: 9s)。'{label}' は配れません")
-                    })?;
+                Node::Chance { cards, children, iso, .. } => {
+                    let err = || format!("ここでは次のカードを指定してください (例: 9s)。'{label}' は配れません");
+                    let user_card = (0..52u8).find(|&c| key(&card_to_string(c)) == key(label)).ok_or_else(err)?;
+                    // 部分木側のカードに直す
+                    let card = user_card - (user_card & 3) + w.suit_map[(user_card & 3) as usize];
+                    let rep = cards.iter().position(|&c| c == card);
+                    let merged = iso.iter().find(|i| i.card == card);
+                    if rep.is_none() && merged.is_none() {
+                        return Err(err());
+                    }
                     for p in 0..2 {
-                        w.reach[p] = game.remove_card(p, &w.reach[p], cards[i]);
-                        alive[p] = game.remove_card(p, &alive[p], cards[i]);
+                        w.reach[p] = game.remove_card(p, &w.reach[p], card);
+                        alive[p] = game.remove_card(p, &alive[p], card);
                         for (dead, &h) in w.dead[p].iter_mut().zip(&game.hands[p]) {
-                            *dead |= contains(h, cards[i]);
+                            *dead |= contains(h, user_card);
                         }
                     }
                     w.norm = game.pair_mass(&alive);
-                    w.node = children[i];
+                    if let Some(i) = rep {
+                        w.node = children[i];
+                    } else if let Some(i) = merged {
+                        // まとめられたカード: 2 つのスートを入れ替えて、代表カードの部分木を見る
+                        let (a, b) = i.suits;
+                        for p in 0..2 {
+                            let swap = &game.swap_hands[(a * 4 + b) as usize][p];
+                            let permute = |v: &[f32]| {
+                                let mut out = vec![0f32; v.len()];
+                                for (&x, &to) in v.iter().zip(swap) {
+                                    out[to as usize] = x;
+                                }
+                                out
+                            };
+                            w.reach[p] = permute(&w.reach[p]);
+                            alive[p] = permute(&alive[p]);
+                            for x in w.perm[p].iter_mut() {
+                                *x = swap[*x as usize];
+                            }
+                        }
+                        for s in w.suit_map.iter_mut() {
+                            *s = if *s == a { b } else if *s == b { a } else { *s };
+                        }
+                        w.node = children[i.rep];
+                    }
                 }
                 _ => return Err(format!("'{label}' の前でゲームが終わっています")),
             }
@@ -599,9 +871,23 @@ impl Solver {
 
     /// 経路の先で選べるラベル (行動、またはカード)
     pub fn children(&self, path: &[String]) -> Result<Vec<String>, String> {
-        Ok(match &self.game.tree[self.walk(path)?.node] {
+        let w = self.walk(path)?;
+        Ok(match &self.game.tree[w.node] {
             Node::Action { actions, .. } => actions.iter().map(|a| a.label()).collect(),
-            Node::Chance { cards, .. } => cards.iter().map(|&c| card_to_string(c)).collect(),
+            Node::Chance { cards, iso, .. } => {
+                // 部分木側のカードを、呼び出し側のスートに戻す
+                let mut all: Vec<Card> = cards
+                    .iter()
+                    .copied()
+                    .chain(iso.iter().map(|i| i.card))
+                    .map(|c| {
+                        let suit = w.suit_map.iter().position(|&s| s == c & 3).unwrap() as u8;
+                        c - (c & 3) + suit
+                    })
+                    .collect();
+                all.sort();
+                all.iter().map(|&c| card_to_string(c)).collect()
+            }
             _ => Vec::new(),
         })
     }
@@ -637,24 +923,29 @@ impl Solver {
         let n = game.hands[player].len();
         let reach_opp = &w.reach[1 - player];
         let half_pot = game.pot / 2.0;
+        // 呼び出し側のハンド番号 -> 部分木側のハンド番号
+        let at = |h: usize| w.perm[player][h] as usize;
 
         let mass = game.unblocked_mass(player, reach_opp);
         let to_ev = |cfv: &[f32]| -> Vec<f64> {
             (0..n)
-                .map(|h| if mass[h] > 0.0 && !w.dead[player][h] { cfv[h] as f64 / mass[h] + half_pot } else { f64::NAN })
+                .map(|h| {
+                    let m = mass[at(h)];
+                    if m > 0.0 && !w.dead[player][h] { cfv[at(h)] as f64 / m + half_pot } else { f64::NAN }
+                })
                 .collect()
         };
         let ev = to_ev(&self.values(w.node, player, reach_opp, false));
         let child_ev: Vec<Vec<f64>> =
             children.iter().map(|&c| to_ev(&self.values(c, player, reach_opp, false))).collect();
         let strategy = self.average_strategy(w.node);
-        let weight: Vec<f64> = (0..n).map(|h| w.reach[player][h] as f64 * mass[h] / w.norm).collect();
+        let weight: Vec<f64> = (0..n).map(|h| w.reach[player][at(h)] as f64 * mass[at(h)] / w.norm).collect();
 
         Ok(NodeView {
             player,
             actions: actions.iter().map(|a| a.label()).collect(),
             hands: game.hand_strings(player),
-            strategy: (0..n).map(|h| (0..actions.len()).map(|a| strategy[a * n + h] as f64).collect()).collect(),
+            strategy: (0..n).map(|h| (0..actions.len()).map(|a| strategy[a * n + at(h)] as f64).collect()).collect(),
             reach_prob: weight.iter().sum(),
             weight,
             ev,
@@ -693,9 +984,25 @@ mod tests {
     }
 
     fn solver(board: &str, oop: &str, ip: &str, cfg: &TreeConfig) -> Solver {
+        solver_with(board, oop, ip, cfg, true, false)
+    }
+
+    fn solver_with(board: &str, oop: &str, ip: &str, cfg: &TreeConfig, isomorphism: bool, compress: bool) -> Solver {
         let board = parse_cards(board).unwrap();
         let (oop, ip) = (Range::parse(oop).unwrap(), Range::parse(ip).unwrap());
-        Solver::new(Game::new(&board, [&oop, &ip], cfg).unwrap())
+        Solver::new(Game::new(&board, [&oop, &ip], cfg, isomorphism).unwrap(), compress)
+    }
+
+    /// チャンスノードごとの (部分木を作ったカードの枚数, まとめたカードの枚数) の最初の 1 つ
+    fn chance_sizes(s: &Solver) -> (usize, usize) {
+        s.game
+            .tree
+            .iter()
+            .find_map(|n| match n {
+                Node::Chance { cards, iso, .. } => Some((cards.len(), iso.len())),
+                _ => None,
+            })
+            .unwrap()
     }
 
     fn path(labels: &[&str]) -> Vec<String> {
@@ -753,7 +1060,7 @@ mod tests {
         for board in ["Ks7h2d4c9s", "AhKhQhJh2c", "8s8d8c3h3d", "5c6d7h8s9c", "2h2d2c2sAh", "Ks7h2d4c", "9h8h7h2c"] {
             let board = parse_cards(board).unwrap();
             let ranges = [random_range(&mut rng, 0.5), random_range(&mut rng, 0.5)];
-            let game = Game::new(&board, [&ranges[0], &ranges[1]], &cfg).unwrap();
+            let game = Game::new(&board, [&ranges[0], &ranges[1]], &cfg, true).unwrap();
             let strength = strength_table(&game);
             assert_eq!(strength.len(), if board.len() == 5 { 1 } else { 48 });
             for traverser in 0..2 {
@@ -815,7 +1122,7 @@ mod tests {
                     .map(|(a, &c)| avg[node][a * n + hands[*player]] as f64 * scalar_value(s, avg, strength, c, hands))
                     .sum()
             }
-            Node::Chance { cards, children, prob, .. } => {
+            Node::Chance { cards, children, iso, prob, .. } => {
                 let mut count = 0;
                 let mut total = 0.0;
                 for (&card, &child) in cards.iter().zip(children) {
@@ -824,6 +1131,15 @@ mod tests {
                     }
                     count += 1;
                     total += prob * scalar_value(s, avg, strength, child, hands);
+                }
+                for i in iso {
+                    if contains(g.hands[0][hands[0]], i.card) || contains(g.hands[1][hands[1]], i.card) {
+                        continue;
+                    }
+                    let swap = &g.swap_hands[(i.suits.0 * 4 + i.suits.1) as usize];
+                    let swapped = [swap[0][hands[0]] as usize, swap[1][hands[1]] as usize];
+                    count += 1;
+                    total += prob * scalar_value(s, avg, strength, children[i.rep], swapped);
                 }
                 assert!((count as f64 * prob - 1.0).abs() < 1e-12, "確率の合計が 1 でない");
                 total
@@ -1043,7 +1359,8 @@ mod tests {
         let s = solver("Ks7h2d4c9s", "AA", "QQ,JJ", &cfg);
         // OOP ルート (2 行動 × 6), IP チェック後 (2 × 12), IP ベット後 (2 × 12), OOP チェック-ベット後 (2 × 6)
         assert_eq!(s.game.num_action_nodes(), 4);
-        assert_eq!(s.game.memory_bytes(), (12 + 24 + 24 + 12) * 2 * 4);
+        assert_eq!(s.game.memory_bytes(false), (12 + 24 + 24 + 12) * 2 * 4);
+        assert_eq!(s.game.memory_bytes(true), (12 + 24 + 24 + 12) * 2 * 2);
     }
 
     #[test]
@@ -1052,15 +1369,251 @@ mod tests {
         let r = |s| Range::parse(s).unwrap();
         let board = parse_cards("AsAhKd7c2s").unwrap();
         // ボードが 4 枚でも 5 枚でもない
-        assert!(Game::new(&board[..3], [&r("QQ"), &r("JJ")], &cfg).is_err());
+        assert!(Game::new(&board[..3], [&r("QQ"), &r("JJ")], &cfg, true).is_err());
         // レンジが全部ボードと重なる
-        assert!(Game::new(&board, [&r("AsAh"), &r("JJ")], &cfg).is_err());
+        assert!(Game::new(&board, [&r("AsAh"), &r("JJ")], &cfg, true).is_err());
         // 両者が同時に持てる組がない
-        assert!(Game::new(&board, [&r("QhQd"), &r("QhQd")], &cfg).is_err());
+        assert!(Game::new(&board, [&r("QhQd"), &r("QhQd")], &cfg, true).is_err());
         // 存在しない行動
         let s = solver("Ks7h2d4c9s", "AA", "QQ", &cfg);
         assert!(s.node_view(&path(&["raise 5"])).is_err());
         assert!(s.node_view(&path(&["check", "check"])).is_err());
         assert!(s.node_view(&path(&["check", "check", "check"])).is_err());
+    }
+
+    /// スート同型を使って解いた戦略を、同型を使わない木に書き写す。
+    /// perm[プレイヤー][full 側のハンド番号] = iso 側のハンド番号 / suit_map[full 側のスート] = iso 側のスート
+    fn expand(iso: &Solver, full: &mut Solver, iso_node: usize, full_node: usize, perm: &[Vec<u32>; 2], suit_map: [u8; 4]) {
+        let full_tree_node = full.game.tree[full_node].clone();
+        match (&iso.game.tree[iso_node], &full_tree_node) {
+            (Node::Action { player, actions, children: ic, .. }, Node::Action { children: fc, .. }) => {
+                let n = iso.game.hands[*player].len();
+                let avg = iso.average_strategy(iso_node);
+                let mut v = vec![0f32; avg.len()];
+                for a in 0..actions.len() {
+                    for h in 0..n {
+                        v[a * n + h] = avg[a * n + perm[*player][h] as usize];
+                    }
+                }
+                full.data[full_node].strategy_sum = Store::F32(v);
+                assert_eq!(ic.len(), fc.len());
+                for (&i, &f) in ic.iter().zip(fc) {
+                    expand(iso, full, i, f, perm, suit_map);
+                }
+            }
+            (Node::Chance { cards: icards, children: ic, iso: merged, .. }, Node::Chance { cards: fcards, children: fc, iso: none, .. }) => {
+                assert!(none.is_empty());
+                assert_eq!(icards.len() + merged.len(), fcards.len());
+                for (&fcard, &fchild) in fcards.iter().zip(fc) {
+                    let card = fcard - (fcard & 3) + suit_map[(fcard & 3) as usize];
+                    if let Some(i) = icards.iter().position(|&c| c == card) {
+                        expand(iso, full, ic[i], fchild, perm, suit_map);
+                    } else {
+                        let m = merged.iter().find(|m| m.card == card).unwrap();
+                        let (a, b) = m.suits;
+                        let swap = &iso.game.swap_hands[(a * 4 + b) as usize];
+                        let new_perm = [0, 1].map(|p| perm[p].iter().map(|&x| swap[p][x as usize]).collect::<Vec<u32>>());
+                        let new_map = suit_map.map(|s| if s == a { b } else if s == b { a } else { s });
+                        expand(iso, full, ic[m.rep], fchild, &new_perm, new_map);
+                    }
+                }
+            }
+            (Node::Fold { .. }, Node::Fold { .. }) | (Node::Showdown { .. }, Node::Showdown { .. }) => {}
+            (a, b) => panic!("木の形が違う: {a:?} vs {b:?}"),
+        }
+    }
+
+    /// スート同型でまとめた木で解いた戦略を、まとめない木に書き写して評価し直すと、
+    /// 期待値もエクスプロイタビリティも一致する (= まとめ方が正しい)。
+    #[test]
+    fn isomorphism_matches_full_tree() {
+        let cfg = config(100.0, 200.0, &[0.5], &[1.0], 2, true);
+        // (ボード, 部分木を作るリバーカードの枚数)
+        let cases = [
+            ("Ks7s2h4h", 35), // クラブ = ダイヤ
+            ("Ks7s2s4s", 22), // クラブ = ダイヤ = ハート
+            ("KsKh7d2c", 36), // ペアボード: スペード = ハート
+            ("Ks7h2d4c", 48), // 4 スートとも違う: まとめられない
+        ];
+        for (board, reps) in cases {
+            let mut iso = solver(board, SMALL_OOP, SMALL_IP, &cfg);
+            assert_eq!(chance_sizes(&iso), (reps, 48 - reps), "{board}");
+            let mut full = solver_with(board, SMALL_OOP, SMALL_IP, &cfg, false, false);
+            assert_eq!(chance_sizes(&full), (48, 0));
+            assert!(iso.game.memory_bytes(false) <= full.game.memory_bytes(false));
+            if reps < 48 {
+                assert!(iso.game.memory_bytes(false) < full.game.memory_bytes(false) * (reps as u64 + 6) / 48);
+            }
+
+            iso.solve(60, 0.0, 10);
+            check_against_enumeration(&iso);
+
+            let identity = [0, 1].map(|p| (0..iso.game.hands[p].len() as u32).collect::<Vec<u32>>());
+            expand(&iso, &mut full, 0, 0, &identity, [0, 1, 2, 3]);
+            let (a, b) = (iso.ev(), full.ev());
+            assert!(close(a[0], b[0], 1e-4) && close(a[1], b[1], 1e-4), "{board}: {a:?} vs {b:?}");
+            let (a, b) = (iso.exploitability(), full.exploitability());
+            assert!((a - b).abs() < 2e-3, "{board}: exploitability {a} vs {b}");
+
+            // 圧縮ありでも同じ。丸めの乱数はハンドごとに違うので、ターンの戦略はスートについて
+            // 厳密には対称でなくなるが、まとめた木での評価はまとめない木での評価とほぼ一致する
+            let mut packed = solver_with(board, SMALL_OOP, SMALL_IP, &cfg, true, true);
+            packed.solve(60, 0.0, 10);
+            expand(&packed, &mut full, 0, 0, &identity, [0, 1, 2, 3]);
+            let (a, b) = (packed.ev(), full.ev());
+            assert!(close(a[0], b[0], 1e-4) && close(a[1], b[1], 1e-4), "{board}: {a:?} vs {b:?}");
+            let (a, b) = (packed.exploitability(), full.exploitability());
+            assert!((a - b).abs() < 2e-3, "{board}: exploitability {a} vs {b}");
+
+            // まとめないで最初から解いても、同じ反復回数でほぼ同じ値になる
+            let mut scratch = solver_with(board, SMALL_OOP, SMALL_IP, &cfg, false, false);
+            scratch.solve(60, 0.0, 10);
+            let (a, b) = (iso.ev()[0], scratch.ev()[0]);
+            assert!((a - b).abs() < 0.05, "{board}: ev {a} vs {b}");
+            let (a, b) = (iso.exploitability(), scratch.exploitability());
+            assert!((a - b).abs() < 0.05, "{board}: exploitability {a} vs {b}");
+        }
+    }
+
+    /// レンジがスートについて対称でないときは、そのスートをまとめない
+    #[test]
+    fn isomorphism_requires_symmetric_ranges() {
+        let cfg = config(100.0, 200.0, &[0.5], &[], 1, false);
+        // ダイヤの AK だけ重みが違う: クラブとダイヤを区別する必要がある
+        let s = solver("Ks7s2h4h", "QQ-99,AKs,AdQd:0.5", SMALL_IP, &cfg);
+        assert_eq!(chance_sizes(&s), (48, 0));
+        let s = solver("Ks7s2h4h", SMALL_OOP, "AA-TT,AcJc", &cfg);
+        assert_eq!(chance_sizes(&s), (48, 0));
+        // モノトーンで、クラブだけ特別: ダイヤとハートはまとめられる
+        let s = solver("Ks7s2s4s", "QQ-99,AKs,AcQc:0.5", SMALL_IP, &cfg);
+        assert_eq!(chance_sizes(&s), (48 - 13, 13));
+    }
+
+    /// まとめられたカード (例: 9d) を経路に指定すると、代表カード (9c) の結果のスートを入れ替えたものが返る
+    #[test]
+    fn isomorphic_card_in_path() {
+        let cfg = config(100.0, 200.0, &[0.5], &[1.0], 2, true);
+        let mut s = solver("Ks7s2h4h", SMALL_OOP, SMALL_IP, &cfg);
+        s.solve(100, 0.0, 10);
+        let cards = s.children(&path(&["check", "check"])).unwrap();
+        assert_eq!(cards.len(), 48);
+        assert!(cards.contains(&"9c".to_string()) && cards.contains(&"9d".to_string()));
+
+        let swap_cd = |hand: &str| -> String {
+            let swapped: String = hand.chars().map(|c| match c { 'c' => 'd', 'd' => 'c', x => x }).collect();
+            // 強いカードを先にする表示順に直す
+            let (a, b) = (parse_cards(&swapped[..2]).unwrap()[0], parse_cards(&swapped[2..]).unwrap()[0]);
+            hand_to_string(a, b)
+        };
+        for tail in [vec![], vec!["check"], vec!["bet 50"], vec!["check", "bet 50"]] {
+            let mut pc = vec!["check", "check", "9c"];
+            let mut pd = vec!["check", "check", "9d"];
+            pc.extend(&tail);
+            pd.extend(&tail);
+            let (c, d) = (s.node_view(&path(&pc)).unwrap(), s.node_view(&path(&pd)).unwrap());
+            assert_eq!(c.actions, d.actions);
+            assert!(close(c.reach_prob, d.reach_prob, 1e-4), "{} vs {}", c.reach_prob, d.reach_prob);
+            let mut compared = 0;
+            for (i, hand) in c.hands.iter().enumerate() {
+                let j = d.hands.iter().position(|h| *h == swap_cd(hand)).unwrap();
+                assert!(close(c.weight[i], d.weight[j], 1e-4), "{hand}: weight {} vs {}", c.weight[i], d.weight[j]);
+                assert_eq!(c.ev[i].is_nan(), d.ev[j].is_nan(), "{hand}");
+                if hand.contains("9c") {
+                    assert!(c.ev[i].is_nan() && c.weight[i] == 0.0);
+                    continue;
+                }
+                assert!(close(c.ev[i], d.ev[j], 1e-4), "{hand}: ev {} vs {}", c.ev[i], d.ev[j]);
+                for a in 0..c.actions.len() {
+                    assert!((c.strategy[i][a] - d.strategy[j][a]).abs() < 1e-5, "{hand}");
+                }
+                compared += 1;
+            }
+            assert!(compared > 50);
+            // 9d を含むハンドは 9d のリバーでは持てない
+            assert!(d.hands.iter().zip(&d.weight).all(|(h, &w)| !h.contains("9d") || w == 0.0));
+        }
+        // スペードやハートのカードはまとめられていないので、そのまま見られる
+        assert!(s.node_view(&path(&["check", "check", "9s"])).is_ok());
+        assert!(s.node_view(&path(&["check", "check", "Ks"])).is_err());
+    }
+
+    /// 16 bit に圧縮しても、理論解のあるゲームで同じ答えに収束する
+    #[test]
+    fn compressed_toy_game_matches_theory() {
+        let cfg = config(100.0, 300.0, &[1.0], &[], 1, false);
+        let mut s = solver_with("2c3d7h8sTc", "AA,QQ", "KK", &cfg, true, true);
+        let e = s.solve(3000, 0.0, 100);
+        assert!(e < 0.05, "exploitability {e}");
+        let root = s.node_view(&[]).unwrap();
+        for (hand, strat) in root.hands.iter().zip(&root.strategy) {
+            let expected = if hand.starts_with('A') { 1.0 } else { 0.5 };
+            assert!((strat[1] - expected).abs() < 0.02, "{hand}: bet {}", strat[1]);
+        }
+        let ev = s.ev();
+        assert!((ev[0] - 75.0).abs() < 0.1 && (ev[1] - 25.0).abs() < 0.1, "{ev:?}");
+    }
+
+    /// 圧縮ありでも、圧縮なしとほぼ同じ速さで収束する (メモリは半分)
+    #[test]
+    fn compressed_turn_converges() {
+        let cfg = config(100.0, 200.0, &[0.5, 1.0], &[1.0], 3, true);
+        let mut plain = solver("Qs Jh 6d 3c", WIDE_OOP, WIDE_IP, &cfg);
+        let mut packed = solver_with("Qs Jh 6d 3c", WIDE_OOP, WIDE_IP, &cfg, true, true);
+        assert_eq!(packed.game.memory_bytes(true) * 2, plain.game.memory_bytes(false));
+        let (a, b) = (plain.solve(300, 0.0, 10), packed.solve(300, 0.0, 10));
+        assert!(b < 0.3, "compressed: {b}");
+        assert!(b < a * 1.5 + 0.02, "compressed {b} vs plain {a}");
+        assert!((plain.ev()[0] - packed.ev()[0]).abs() < 0.1);
+    }
+
+    /// 16 bit への丸め。四捨五入は誤差が目盛りの半分以下。
+    /// 確率的丸めは誤差が目盛り 1 つ未満で、平均すると元の値に一致し、0 は必ず 0 のまま
+    #[test]
+    fn store_rounding() {
+        let n = 4;
+        let values = [1000.0f32, -250.3, 0.0, 0.0101, 3.3, -0.004, 999.9999, 12.5];
+        let mut s = Store::new(8, true);
+        s.update(n, Rounding::Nearest, |a, h, _| values[a * n + h]);
+        let Store::I16 { data, scale } = &s else { panic!() };
+        assert_eq!(data[0], i16::MAX);
+        for (&d, v) in data.iter().zip(values) {
+            assert!((d as f32 * scale - v).abs() <= scale * 0.5001, "{d} {v}");
+        }
+
+        let positive = values.map(f32::abs);
+        let rounds = 20000;
+        let mut mean = [0f64; 8];
+        for seed in 0..rounds {
+            let mut s = Store::new(8, true);
+            s.update(n, Rounding::Stochastic(seed), |a, h, _| positive[a * n + h]);
+            let Store::I16 { data, scale } = &s else { panic!() };
+            assert!(data[0] >= i16::MAX - 1 && data[2] == 0, "{data:?}");
+            for ((m, &d), v) in mean.iter_mut().zip(data).zip(positive) {
+                assert!((d as f32 * scale - v).abs() < scale * 1.0001, "{d} {v}");
+                *m += (d as f32 * scale) as f64 / rounds as f64;
+            }
+        }
+        // 目盛りは 1000 / 32767 = 0.03。平均の標準偏差は最大でも 0.015 / sqrt(20000) = 0.0001
+        for (m, v) in mean.iter().zip(positive) {
+            assert!((m - v as f64).abs() < 6e-4, "mean {m} vs {v}");
+        }
+    }
+
+    #[test]
+    fn discount_schedule() {
+        let d = DcfrParams::PAPER.discount(0);
+        assert_eq!((d.positive_regret, d.negative_regret, d.strategy), (0.0, 0.5, 0.0));
+        assert_ne!(DcfrParams::PAPER.discount(1).seed, DcfrParams::PAPER.discount(2).seed);
+        let d = DcfrParams::PAPER.discount(4);
+        assert!((d.positive_regret - 8.0 / 9.0).abs() < 1e-6 && (d.strategy - 0.64).abs() < 1e-6);
+        // リセットあり: 4 のべき乗の反復を終えた直後は、累積戦略を捨てる
+        for done in [1, 4, 16, 64, 256, 1024] {
+            assert_eq!(DcfrParams::RESET.discount(done).strategy, 0.0, "{done}");
+        }
+        let d = DcfrParams::RESET.discount(6); // 4 でリセットしてから 2 反復
+        assert!((d.strategy - (2.0f32 / 3.0).powi(3)).abs() < 1e-6);
+        let d = DcfrParams::RESET.discount(255); // 64 でリセットしてから 191 反復
+        assert!((d.strategy - (191.0f32 / 192.0).powi(3)).abs() < 1e-6);
+        assert_eq!(DcfrParams::RESET.discount(255).positive_regret, DcfrParams::PAPER.discount(255).positive_regret);
     }
 }

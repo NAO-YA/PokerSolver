@@ -34,6 +34,7 @@ struct NodeView {
 #[pyclass]
 struct Solver {
     solver: crate::solver::Solver,
+    compress: bool,
 }
 
 #[pymethods]
@@ -43,12 +44,15 @@ impl Solver {
     /// bet_sizes / raise_sizes はポットに対する割合 (0.5 = ハーフポット) で、リバー用。
     /// turn_* を省略するとリバーと同じサイズ、ip_* を省略すると同じストリートの OOP と同じサイズを使う。
     /// max_memory_gb を指定すると、必要なメモリがそれを超えるときにエラーにする。
+    /// compress = True で学習データを 16 bit に圧縮する (メモリ半分。精度は少し落ちる)。
+    /// isomorphism = False にすると、スートが違うだけのリバーカードをまとめない (検証用)。
     #[new]
     #[pyo3(signature = (board, oop_range, ip_range, pot=100.0, stack=100.0, bet_sizes=vec![0.5, 1.0],
                         raise_sizes=vec![1.0], max_bets=3, add_allin=true,
                         ip_bet_sizes=None, ip_raise_sizes=None,
                         turn_bet_sizes=None, turn_raise_sizes=None,
-                        ip_turn_bet_sizes=None, ip_turn_raise_sizes=None, max_memory_gb=None))]
+                        ip_turn_bet_sizes=None, ip_turn_raise_sizes=None, max_memory_gb=None,
+                        compress=false, isomorphism=true))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         board: &str,
@@ -67,6 +71,8 @@ impl Solver {
         ip_turn_bet_sizes: Option<Vec<f64>>,
         ip_turn_raise_sizes: Option<Vec<f64>>,
         max_memory_gb: Option<f64>,
+        compress: bool,
+        isomorphism: bool,
     ) -> PyResult<Self> {
         let board = parse_cards(board).map_err(value_error)?;
         let oop = Range::parse(oop_range).map_err(value_error)?;
@@ -87,17 +93,18 @@ impl Solver {
             max_bets,
             add_allin,
         };
-        let game = Game::new(&board, [&oop, &ip], &cfg).map_err(value_error)?;
-        let gb = game.memory_bytes() as f64 / (1u64 << 30) as f64;
+        let game = Game::new(&board, [&oop, &ip], &cfg, isomorphism).map_err(value_error)?;
+        let gb = game.memory_bytes(compress) as f64 / (1u64 << 30) as f64;
         if let Some(limit) = max_memory_gb {
             if gb > limit {
+                let hint = if compress { "" } else { "圧縮を有効にするか、" };
                 return Err(value_error(format!(
                     "メモリが約 {gb:.1} GB 必要で、上限 {limit} GB を超えます。\
-                     ベット/レイズサイズを減らすか、レンジを狭くしてください"
+                     {hint}ベット/レイズサイズを減らすか、レンジを狭くしてください"
                 )));
             }
         }
-        Ok(Solver { solver: crate::solver::Solver::new(game) })
+        Ok(Solver { solver: crate::solver::Solver::new(game, compress), compress })
     }
 
     /// 最大 iterations 回まわす。target (ポットに対する %) を指定すると、
@@ -146,7 +153,20 @@ impl Solver {
     /// 学習用データのメモリ使用量 (MB)
     #[getter]
     fn memory_mb(&self) -> f64 {
-        self.solver.game.memory_bytes() as f64 / (1u64 << 20) as f64
+        self.solver.game.memory_bytes(self.compress) as f64 / (1u64 << 20) as f64
+    }
+
+    /// 学習データを 16 bit に圧縮しているか
+    #[getter]
+    fn compressed(&self) -> bool {
+        self.compress
+    }
+
+    /// ターンから解くとき: (部分木を作ったリバーカードの枚数, スートの対称性でまとめて省いた枚数)。
+    /// リバーから解くときは None
+    #[getter]
+    fn river_cards(&self) -> Option<(usize, usize)> {
+        self.solver.game.chance_summary()
     }
 
     /// player (0 = OOP, 1 = IP) のハンド一覧

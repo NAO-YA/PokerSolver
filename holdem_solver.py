@@ -10,6 +10,7 @@
   python3 holdem_solver.py --board "Qs Jh 6d 3c"   # 同じ状況をターンから解く
   python3 holdem_solver.py --board "Ks7h2d4c" --oop "QQ-88,AKs,AQs" --ip "AA-TT,KQs" \\
       --pot 100 --stack 200 --bet-sizes 33,75 --raise-sizes 100 --turn-bet-sizes 50
+  python3 holdem_solver.py --board "Ks 7s 2h 4h" --compress   # 学習データを 16 bit に圧縮 (メモリ半分)
 
 結果の見方 (--path で見る場所を指定。行動とカードをカンマで区切る):
   --path "check,bet 50"            # check -> bet 50 を受けた OOP の戦略
@@ -194,6 +195,10 @@ def main():
     parser.add_argument("--target", type=float, default=None,
                         help="ここまで下がったら止める (ポットに対する %%)。既定はリバー 0.02、ターン 0.1")
     parser.add_argument("--max-memory-gb", type=float, default=8.0, help="これより多くのメモリが必要ならやめる")
+    parser.add_argument("--compress", action="store_true",
+                        help="学習データを 16 bit に圧縮する (メモリ半分。1 反復は 1〜3 割遅くなる)")
+    parser.add_argument("--no-isomorphism", action="store_true",
+                        help="スートが違うだけのリバーカードをまとめない (検証用。遅くなる)")
     parser.add_argument("--path", default="", help='詳しく見る場所 (例: "check,bet 50" / "check,check,9s")')
     parser.add_argument("--combos", action="store_true", help="コンボ単位で表示する")
     args = parser.parse_args()
@@ -216,6 +221,8 @@ def main():
             ip_turn_bet_sizes=percent_list(args.ip_turn_bet_sizes),
             ip_turn_raise_sizes=percent_list(args.ip_turn_raise_sizes),
             max_memory_gb=args.max_memory_gb,
+            compress=args.compress,
+            isomorphism=not args.no_isomorphism,
         )
         path = [p.strip() for p in args.path.split(",") if p.strip()]
         kind = solver.node_kind(path)  # 経路の間違いは解く前に知らせる
@@ -230,7 +237,14 @@ def main():
     print(
         f"OOP {len(solver.hands(0))} コンボ / IP {len(solver.hands(1))} コンボ / "
         f"手番ノード {solver.num_action_nodes} 個 / メモリ {solver.memory_mb:.1f} MB"
+        + (" (16 bit 圧縮)" if solver.compressed else "")
     )
+    if solver.river_cards is not None:
+        kept, merged = solver.river_cards
+        if merged:
+            print(f"リバーカード 48 枚のうち {merged} 枚は、スートが違うだけの {kept} 枚のどれかと同じ結果になるので計算を省略")
+        elif not args.no_isomorphism:
+            print("リバーカード 48 枚をすべて計算 (このボードとレンジでは、スートの入れ替えで同じになるカードがない)")
 
     # 少しずつ解いて、時間がかかるときは途中経過を表示する
     start = last_report = time.perf_counter()
